@@ -26,6 +26,9 @@ pip install 'git+https://github.com/rammp-org/ramms-tools.git@v0.2.1'
 
 # With EXR support (for camera capture replay)
 pip install -e '.[exr]'
+
+# With the Remote Control WebSocket client (ramms_tools.unreal_remote.websocket)
+pip install -e '.[ws]'
 ```
 
 ## Requirements
@@ -289,6 +292,93 @@ frees its point. Sim limits: Remote Control callers get 32 of a world's 64
 tracked IMU points, a world runs at most 8 IMU streams, body / target names are
 at most 256 characters, a stream's port is clamped to 1..65535, and
 `ReadImuSamplesJson` returns complete samples only.
+
+### Remote Control over WebSocket
+
+`ramms_tools.unreal_remote.websocket` talks to the same Remote Control API over
+its WebSocket (port 30020, `-RCWebControlEnable` in a packaged game), for a
+client that pushes inputs into the engine at a rate or waits for events from
+it -- the RAMMP UI bridge's traffic. It needs `pip install 'ramms-tools[ws]'`.
+
+Why not HTTP or the WebSocket's `http` tunnel for that: UE services Remote
+Control once per frame, and its WebSocket server writes **at most one message
+per client per frame**, from a queue with no limit. Every tunnelled request
+costs one of those as its reply, so at 24 FPS a client asking for more than 24
+replies a second falls behind silently, and so does every event queued behind
+them. Against RammpUI at 24 FPS with 40 `UpdateDetectedObjects` a second, taps
+sent through a 15 Hz `PollUIEvents` loop arrived seconds late and repeatedly;
+with the calls below they arrive in about 75 ms, once each.
+
+| | What it sends | Replies from UE |
+|---|---|---|
+| `object_call(path, function, params)` | WS `object.call`, by the UFUNCTION's C++ name | none (a failure shows only in UE's log, as `WebSocket Function call failed`) |
+| `request(verb, url, body)` | one request through the `http` tunnel, matched to its reply by `RequestId` | one |
+| `batch([(verb, url, body), ...])` | ONE tunnelled `/remote/batch` (UE's own WS `batch` message replies per request) | one |
+| `register_preset(name)` | `preset.register`, again on every reconnect | none; then `PresetFieldsChanged` as exposed properties change |
+| `PresetIndex.load(rc)` | `/remote/presets` + one batch describing them all | two |
+| `PropertyEventStream(rc, "UIEventsJson", on_event)` | look-up, `preset.register`, one property read per connection | notifications only |
+
+```python
+import asyncio, json
+from ramms_tools.unreal_remote.websocket import RemoteControlWebSocket, PresetIndex, PropertyEventStream
+
+async def main():
+    rc = RemoteControlWebSocket("127.0.0.1")   # 30020; reconnects until rc.close()
+    rc.start()
+    await rc.wait_connected()
+
+    # By C++ name: the preset label can be renamed, and object.call needs the bound objects anyway.
+    index = await PresetIndex.load(rc)
+    update = index.function("UpdateDetectedObjects")   # .preset, .label, .function, .owners, .arguments
+    await rc.object_call_all(update.owners, update.function, {"DetectedObjectsJSON": json.dumps({"objects": []})})
+
+    # UI events, pushed by UE: each once, in order, none from before this connection.
+    stream = PropertyEventStream(rc, "UIEventsJson", on_event=print)
+    stream.start()
+    await asyncio.sleep(60)
+    await rc.close()
+
+asyncio.run(main())
+```
+
+From synchronous code, `RemoteControlThread` runs the same on a background
+thread: `object_call` returns at once (a future of whether it was sent),
+`request` / `batch` / `load_index` block, and `watch_events` callbacks run on
+that thread.
+
+```python
+from ramms_tools.unreal_remote.websocket import RemoteControlThread
+
+with RemoteControlThread("127.0.0.1") as rc:
+    panel = rc.load_index().function("UpdatePanel")
+    rc.object_call_all(panel.owners, panel.function, {"PanelJSON": "{}"})
+    rc.watch_events("UIEventsJson", on_event=print, wait=5.0)
+```
+
+What to know:
+
+- **`object.call` is allow-listed like every remote function call**: the
+  function's class needs its `CustomAllowedRemoteFunctionCalls` entry (next
+  section), exactly as for `/remote/object/call` and preset calls -- so a
+  function that works through a preset is already allowed. The difference is
+  that a refusal is not reported back: it is only in UE's log.
+- **Tunnelled URLs are not URL-decoded**: write a label with its spaces
+  (`/remote/preset/RCPS/property/UIEvents Json`), not `%20`.
+- **Event-buffer properties.** `PropertyEventStream` / `SequencedEventFeed` read a
+  property holding the engine's recent events and the latest sequence number --
+  `{"latest_seq": N, "events": [{..., "seq": n}, ...]}` like RammsUI's
+  `RammsBridgeReceiver.UIEventsJson`, other key names by argument. Because each
+  value carries several events, events that change the property within one
+  notification interval (which UE sends as one notification) all arrive. A
+  sequence that goes back (the level reloaded) starts over; events that fell
+  out of the buffer between two notifications are logged.
+- **Notification timing** is project config: UE sends notifications every
+  `WebControl.FramesBetweenPropertyNotifications` frames and, in a packaged game,
+  notices a changed property by watching it every
+  `RemoteControl.FramesBetweenPropertyWatch` frames (RammpUI: 1 and 2, in
+  `[ConsoleVariables]` of `DefaultEngine.ini`). In the editor and `-game` it
+  only notices changes the owner reports (`OnObjectPropertyChanged`), which
+  `RammsBridgeReceiver` does.
 
 ### Remote Control allow-list
 

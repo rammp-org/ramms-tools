@@ -1,0 +1,859 @@
+"""
+Unreal Engine Remote Control over WebSocket (default port 30020), for asyncio.
+
+Why this exists next to the HTTP client (``ramms_tools.unreal_remote.UnrealRemote``):
+UE services its Remote Control servers once per engine frame, on the game
+thread. Its WebSocket server writes at most ONE queued message per client per
+frame, and that queue has no limit. At 24 FPS (the RAMMP Jetson) a client gets
+24 messages a second from UE, all told -- and every request through the WS
+``"http"`` tunnel costs one of them as its reply. A client that asks for
+replies faster than that falls behind without ever seeing an error: replies,
+and every event queued behind them, arrive later and later. So this module
+spends UE's replies only where an answer is needed:
+
+- ``object_call`` sends a WS ``"object.call"``, which UE runs and does not
+  answer. Use it for inputs pushed into UE at a rate (detections, joint
+  targets, panels). The cost: a failed call is only visible in UE's log
+  (``WebSocket Function call failed``). It is checked against the project's
+  Remote Control allow-list (``CustomAllowedRemoteFunctionCalls`` in
+  ``Config/DefaultRemoteControl.ini``) exactly as ``/remote/object/call`` is.
+- ``request`` tunnels one HTTP request and waits for its reply, matched by a
+  ``RequestId`` that UE echoes. ``batch`` puts several requests in ONE
+  ``/remote/batch`` request, so they cost one reply. (UE's own WS ``"batch"``
+  message replies to each request in it, so it saves nothing.)
+- ``register_preset`` subscribes to a preset's notifications: UE then pushes
+  ``PresetFieldsChanged`` whenever an exposed property changes, at most every
+  ``WebControl.FramesBetweenPropertyNotifications`` frames. In a packaged game
+  UE notices the change by watching the property every
+  ``RemoteControl.FramesBetweenPropertyWatch`` frames; in the editor and
+  ``-game`` the owner must report it (``PostEditChangeProperty`` /
+  ``FCoreUObjectDelegates::OnObjectPropertyChanged``). A notification carries
+  the property's new value, so nothing has to be polled.
+- ``PresetIndex`` reads what every preset exposes -- functions and properties
+  by their C++ name, with the label a preset call routes by and the objects
+  they are bound to (what ``object_call`` needs) -- in one batch.
+- ``SequencedEventFeed`` / ``PropertyEventStream`` take events from a property
+  that holds an engine-side buffer of recent events with sequence numbers
+  (RammsUI's ``RammsBridgeReceiver.UIEventsJson``:
+  ``{"latest_seq": N, "events": [{..., "seq": n}, ...]}``). Each event is
+  delivered once, in order, even when several changes coalesce into one
+  notification, and events from before the connection are not replayed.
+- ``RemoteControlThread`` runs all of this on a background thread for
+  synchronous code.
+
+Usage (asyncio):
+
+    from ramms_tools.unreal_remote.websocket import RemoteControlWebSocket, PresetIndex, PropertyEventStream
+
+    rc = RemoteControlWebSocket("127.0.0.1")
+    rc.start()                                   # connects, and reconnects, in the background
+    await rc.wait_connected()
+    index = await PresetIndex.load(rc)
+    update = index.function("UpdateDetectedObjects")
+    await rc.object_call_all(update.owners, update.function, {"DetectedObjectsJSON": "..."})
+    stream = PropertyEventStream(rc, "UIEventsJson", on_event=print)
+    stream.start()                               # UI events, pushed by UE
+
+Usage (synchronous):
+
+    from ramms_tools.unreal_remote.websocket import RemoteControlThread
+
+    with RemoteControlThread("127.0.0.1") as rc:
+        index = rc.load_index()
+        update = index.function("UpdatePanel")
+        rc.object_call_all(update.owners, update.function, {"PanelJSON": "{}"})
+        rc.watch_events("UIEventsJson", on_event=print)   # called on the background thread
+
+Needs the ``websockets`` package, 12.0 or later (``pip install 'ramms-tools[ws]'``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import inspect
+import itertools
+import json
+import logging
+import threading
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence, Union
+
+try:
+    import websockets
+except ImportError as exc:  # pragma: no cover - exercised only without the extra
+    raise ImportError(
+        "ramms_tools.unreal_remote.websocket needs the 'websockets' package: pip install 'ramms-tools[ws]'"
+    ) from exc
+
+from ramms_tools.unreal_remote import UnrealRemoteError
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_WS_PORT = 30020
+
+Callback = Callable[..., Union[None, Awaitable[None]]]
+
+
+class RemoteControlWebSocketError(UnrealRemoteError):
+    """A request through the WebSocket failed: UE refused it, or answered in a shape this module does not read."""
+
+
+@dataclass(frozen=True)
+class RemoteResponse:
+    """UE's reply to one tunnelled HTTP request."""
+
+    code: int
+    body: Any
+
+    @property
+    def ok(self) -> bool:
+        # Remote Control reports some failures in-band, with code 200 and an errorMessage.
+        return self.code == 200 and not (isinstance(self.body, dict) and "errorMessage" in self.body)
+
+    @property
+    def error(self) -> Optional[str]:
+        if self.ok:
+            return None
+        if isinstance(self.body, dict) and self.body.get("errorMessage"):
+            return str(self.body["errorMessage"]).strip()
+        return f"HTTP {self.code}" if self.code else "no reply"
+
+    def raise_for_error(self, what: str = "request") -> "RemoteResponse":
+        if not self.ok:
+            raise RemoteControlWebSocketError(f"{what}: {self.error}")
+        return self
+
+
+async def _invoke(callback: Callback, *args: Any) -> None:
+    """Run a sync or async callback, logging (not raising) what it raises."""
+    try:
+        result = callback(*args)
+        if inspect.isawaitable(result):
+            await result
+    except Exception:  # a callback's bug must not take the receive loop down
+        logger.exception("Remote Control WebSocket callback %r failed", callback)
+
+
+class RemoteControlWebSocket:
+    """
+    One WebSocket connection to UE's Remote Control server, reconnecting until closed.
+
+    Args:
+        host: Hostname or IP of the UE instance.
+        port: WebSocket port (``WebControl.WebSocketServerPort``, default 30020).
+        timeout: Default time to wait for a reply, and for the connection to open, in seconds.
+        reconnect_delay: First wait before reconnecting; doubles up to max_reconnect_delay while UE is away.
+        max_reconnect_delay: Longest wait between reconnection attempts.
+
+    Every message from UE that is not a reply to one of this client's requests
+    goes to the listeners (``add_listener``); ``on_fields_changed`` is the
+    shortcut for property notifications. Presets registered with
+    ``register_preset`` are registered again on every new connection.
+    """
+
+    def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_WS_PORT, *, timeout: float = 5.0,
+                 reconnect_delay: float = 1.0, max_reconnect_delay: float = 10.0):
+        self.url = f"ws://{host}:{port}"
+        self.timeout = timeout
+        self.reconnect_delay = reconnect_delay
+        self.max_reconnect_delay = max_reconnect_delay
+        # Bumped on every new connection: lets a caller tell "still the connection I set up" from a new one.
+        self.generation = 0
+        self._ws: Any = None
+        self._task: Optional[asyncio.Task] = None
+        self._closing = False
+        self._connected: Optional[asyncio.Event] = None
+        self._request_ids = itertools.count(1)
+        self._pending: dict[int, asyncio.Future] = {}
+        self._presets: dict[str, bool] = {}  # name -> IgnoreRemoteChanges
+        self._registered: set[str] = set()  # registered on the current connection
+        self._listeners: list[Callback] = []
+        self._on_connect: list[Callback] = []
+        self._on_disconnect: list[Callback] = []
+
+    # ── connection ───────────────────────────────────────────────
+
+    @property
+    def connected(self) -> bool:
+        return self._ws is not None
+
+    def start(self) -> asyncio.Task:
+        """Connect in the background (on the running loop), reconnecting until ``close()``."""
+        if self._task is None or self._task.done():
+            self._closing = False
+            self._task = asyncio.get_running_loop().create_task(self.run(), name="ramms-rc-websocket")
+        return self._task
+
+    async def wait_connected(self, timeout: Optional[float] = None) -> None:
+        """Wait until a connection is open; raises TimeoutError after ``timeout`` seconds (None: wait forever)."""
+        if self.connected:
+            return
+        try:
+            await asyncio.wait_for(self._connected_event().wait(), timeout)
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"no WebSocket connection to {self.url} within {timeout} s") from exc
+
+    async def close(self) -> None:
+        """Stop reconnecting and close the connection. Requests still waiting fail with ConnectionError."""
+        self._closing = True
+        ws = self._ws
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        task = self._task
+        if task is not None and task is not asyncio.current_task():
+            try:  # let the loop see the close and run its disconnect callbacks; cancelled if it takes longer
+                await asyncio.wait_for(task, 2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+        self._fail_pending("closed")
+
+    async def run(self) -> None:
+        """The connection loop ``start()`` runs: connect, serve messages, wait, reconnect."""
+        delay = self.reconnect_delay
+        logged_down = False
+        while not self._closing:
+            try:
+                # max_size=None: a preset description or a batch reply can exceed the library's 1 MiB default.
+                ws = await asyncio.wait_for(websockets.connect(self.url, max_size=None), self.timeout)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not logged_down:
+                    logger.warning("Remote Control WebSocket %s unreachable (%s); retrying", self.url, exc)
+                    logged_down = True
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, self.max_reconnect_delay)
+                continue
+            delay, logged_down = self.reconnect_delay, False
+            self._ws = ws
+            self.generation += 1
+            self._registered = set()
+            logger.info("Remote Control WebSocket connected to %s", self.url)
+            try:
+                for name in list(self._presets):
+                    await self.register_preset(name, self._presets[name])
+                self._connected_event().set()
+                for callback in list(self._on_connect):
+                    # Not awaited inline: a callback that makes requests needs this loop to read their replies.
+                    asyncio.get_running_loop().create_task(_invoke(callback, self))
+                async for message in ws:
+                    self._dispatch(message)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not self._closing:
+                    logger.warning("Remote Control WebSocket %s dropped: %s", self.url, exc)
+            finally:
+                self._ws = None
+                self._connected_event().clear()
+                self._fail_pending("WebSocket disconnected")
+            for callback in list(self._on_disconnect):
+                await _invoke(callback, self)
+            if not self._closing:
+                await asyncio.sleep(delay)
+
+    def _connected_event(self) -> asyncio.Event:
+        if self._connected is None:
+            self._connected = asyncio.Event()
+        return self._connected
+
+    def _fail_pending(self, reason: str) -> None:
+        pending, self._pending = self._pending, {}
+        for future in pending.values():
+            if not future.done():
+                future.set_exception(ConnectionError(reason))
+
+    def _dispatch(self, raw: Union[str, bytes]) -> None:
+        try:
+            # strict=False: Remote Control puts raw newlines in some errorMessages.
+            message = json.loads(raw, strict=False)
+        except (TypeError, ValueError):
+            logger.debug("Remote Control WebSocket: unreadable message %r", raw[:200])
+            return
+        if not isinstance(message, dict):
+            return
+        if "ResponseCode" in message:
+            # A reply: matched to its request by the RequestId UE echoes. A reply nobody waits for (its request
+            # timed out) is dropped rather than kept.
+            future = self._pending.pop(message.get("RequestId"), None)
+            if future is not None and not future.done():
+                future.set_result(RemoteResponse(int(message.get("ResponseCode") or 0), message.get("ResponseBody")))
+            return
+        for listener in list(self._listeners):
+            asyncio.get_running_loop().create_task(_invoke(listener, message))
+
+    # ── callbacks ────────────────────────────────────────────────
+
+    def add_listener(self, callback: Callable[[dict], Any]) -> Callable[[], None]:
+        """Call ``callback(message)`` for every message from UE that is not a reply. Returns a remover."""
+        self._listeners.append(callback)
+        return lambda: self._listeners.remove(callback) if callback in self._listeners else None
+
+    def on_fields_changed(self, callback: Callable[[str, dict], Any]) -> Callable[[], None]:
+        """Call ``callback(preset_name, field)`` for each entry of every ``PresetFieldsChanged`` notification.
+
+        ``field`` is UE's entry as is: ``PropertyLabel``, ``ObjectPath``, ``Id``, ``PropertyValue``. One
+        notification can carry several fields, and several changes of one field within a notification
+        interval arrive as one, with the last value.
+        """
+        async def listener(message: dict) -> None:
+            if message.get("Type") != "PresetFieldsChanged":
+                return
+            for field in message.get("ChangedFields") or []:
+                if isinstance(field, dict):
+                    await _invoke(callback, message.get("PresetName") or "", field)
+        return self.add_listener(listener)
+
+    def on_connect(self, callback: Callable[["RemoteControlWebSocket"], Any]) -> None:
+        """Call ``callback(self)`` on every new connection (after its presets are registered again)."""
+        self._on_connect.append(callback)
+
+    def on_disconnect(self, callback: Callable[["RemoteControlWebSocket"], Any]) -> None:
+        self._on_disconnect.append(callback)
+
+    # ── sending ──────────────────────────────────────────────────
+
+    async def send(self, message_name: str, parameters: dict) -> bool:
+        """Send one WS message as is. False (nothing sent) when not connected."""
+        ws = self._ws
+        if ws is None:
+            return False
+        await ws.send(json.dumps({"MessageName": message_name, "Parameters": parameters}))
+        return True
+
+    async def object_call(self, object_path: str, function: str, parameters: Optional[dict] = None,
+                          transaction: bool = False) -> bool:
+        """Call UFUNCTION ``function`` (its C++ name) on one object. UE sends no reply, success or failure.
+
+        Returns whether the message was sent (False when not connected).
+        """
+        return await self.send("object.call", {
+            "ObjectPath": object_path,
+            "FunctionName": function,
+            "Parameters": parameters or {},
+            "GenerateTransaction": bool(transaction),
+        })
+
+    async def object_call_all(self, object_paths: Iterable[str], function: str, parameters: Optional[dict] = None,
+                              transaction: bool = False) -> int:
+        """``object_call`` on each object (a preset entry can be bound to several). Returns how many were sent."""
+        sent = 0
+        for path in object_paths:
+            sent += bool(await self.object_call(path, function, parameters, transaction))
+        return sent
+
+    async def request(self, verb: str, url: str, body: Any = None, timeout: Optional[float] = None) -> RemoteResponse:
+        """One HTTP request through the WS ``"http"`` tunnel, and UE's reply to it.
+
+        ``url`` reaches UE's router as written -- it is not URL-decoded on this path, so a label keeps its
+        spaces (``/remote/preset/RCPS/property/UIEvents Json``), unlike over HTTP. Raises ConnectionError when
+        not connected (or the connection drops first) and TimeoutError when no reply comes within ``timeout``. A refusal by UE is a RemoteResponse that is not ``ok``, not an exception.
+        """
+        ws = self._ws
+        if ws is None:
+            raise ConnectionError(f"not connected to {self.url}")
+        request_id = next(self._request_ids)
+        parameters: dict[str, Any] = {"RequestId": request_id, "Url": url, "Verb": verb}
+        if body is not None:
+            parameters["Body"] = body
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
+            await ws.send(json.dumps({"MessageName": "http", "Parameters": parameters}))
+            return await asyncio.wait_for(future, timeout or self.timeout)
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"no reply from UE to {verb} {url}") from exc
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def batch(self, requests: Sequence[tuple[str, str, Any]], timeout: Optional[float] = None
+                    ) -> list[RemoteResponse]:
+        """Several ``(verb, url, body)`` requests in ONE tunnelled ``/remote/batch``: one reply from UE for all.
+
+        UE runs them in order, in one frame. Returns one RemoteResponse per request, in order; a request UE
+        gave no answer for comes back with code 0. Raises RemoteControlWebSocketError if the batch itself
+        is refused.
+        """
+        if not requests:
+            return []
+        wrapped = []
+        for index, (verb, url, body) in enumerate(requests):
+            entry: dict[str, Any] = {"RequestId": index, "URL": url, "Verb": verb}
+            if body is not None:
+                entry["Body"] = body
+            wrapped.append(entry)
+        reply = (await self.request("PUT", "/remote/batch", {"Requests": wrapped}, timeout)).raise_for_error("batch")
+        by_id = {}
+        for sub in (reply.body or {}).get("Responses", []) if isinstance(reply.body, dict) else []:
+            if isinstance(sub, dict):
+                by_id[sub.get("RequestId")] = RemoteResponse(int(sub.get("ResponseCode") or 0), sub.get("ResponseBody"))
+        return [by_id.get(index, RemoteResponse(0, None)) for index in range(len(requests))]
+
+    async def register_preset(self, name: str, ignore_remote_changes: bool = False) -> bool:
+        """Subscribe to ``name``'s notifications, on this connection and every later one. No reply.
+
+        ``ignore_remote_changes``: leave out changes made by Remote Control clients (this one included).
+        Returns whether it was sent now (False: not connected; it is sent on connecting).
+        """
+        self._presets[name] = ignore_remote_changes
+        if name in self._registered:
+            return True
+        sent = await self.send("preset.register", {"PresetName": name, "IgnoreRemoteChanges": ignore_remote_changes})
+        if sent:
+            self._registered.add(name)
+        return sent
+
+    async def unregister_preset(self, name: str) -> bool:
+        self._presets.pop(name, None)
+        self._registered.discard(name)
+        return await self.send("preset.unregister", {"PresetName": name})
+
+    # ── common reads ─────────────────────────────────────────────
+
+    async def get_presets(self, timeout: Optional[float] = None) -> list[str]:
+        """Names of the presets UE has loaded."""
+        reply = (await self.request("GET", "/remote/presets", timeout=timeout)).raise_for_error("list presets")
+        rows = reply.body.get("Presets", []) if isinstance(reply.body, dict) else []
+        return [row.get("Name") for row in rows if isinstance(row, dict) and row.get("Name")]
+
+    async def describe_presets(self, names: Sequence[str], timeout: Optional[float] = None) -> dict[str, dict]:
+        """Every preset in ``names`` described, in one batch: name -> description (those UE could describe)."""
+        replies = await self.batch([("GET", "/remote/preset/" + name, None) for name in names], timeout)
+        described = {}
+        for name, reply in zip(names, replies):
+            if reply.ok and isinstance(reply.body, dict):
+                described[name] = reply.body
+            else:
+                logger.warning("preset %s could not be described: %s", name, reply.error)
+        return described
+
+    async def get_preset_property(self, preset: str, label: str, timeout: Optional[float] = None) -> list[Any]:
+        """The value of an exposed property, once per object it is bound to (``PropertyValues``)."""
+        url = f"/remote/preset/{preset}/property/{label}"
+        reply = (await self.request("GET", url, timeout=timeout)).raise_for_error(f"read {preset}.{label}")
+        values = reply.body.get("PropertyValues", []) if isinstance(reply.body, dict) else []
+        return [entry.get("PropertyValue") for entry in values if isinstance(entry, dict)]
+
+    def __repr__(self) -> str:
+        return f"RemoteControlWebSocket('{self.url}', connected={self.connected})"
+
+
+# ── what presets expose ──────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ExposedFunction:
+    """A function a preset exposes. ``function`` is the UFUNCTION's C++ name (what ``object_call`` takes),
+    ``label`` the name a preset call routes by (``/remote/preset/<preset>/function/<label>``), which the
+    Remote Control UI can rename. ``owners`` is None when UE did not say, [] when bound to nothing."""
+
+    preset: str
+    label: str
+    function: str
+    owners: Optional[tuple[str, ...]]
+    arguments: tuple[str, ...] = ()
+
+    @property
+    def bound(self) -> bool:
+        return bool(self.owners)
+
+
+@dataclass(frozen=True)
+class ExposedProperty:
+    """A property a preset exposes, by its C++ name (``property``) and label (what notifications name)."""
+
+    preset: str
+    label: str
+    property: str
+    owners: Optional[tuple[str, ...]]
+
+    @property
+    def bound(self) -> bool:
+        return bool(self.owners)
+
+
+def _owners(entry: dict) -> Optional[tuple[str, ...]]:
+    # A missing OwnerObjects key is "unknown", not "bound to nothing" -- only an empty list means orphaned.
+    if "OwnerObjects" not in entry:
+        return None
+    return tuple(o.get("Path", "") for o in (entry.get("OwnerObjects") or []) if isinstance(o, dict) and o.get("Path"))
+
+
+class PresetIndex:
+    """What every preset exposes, by C++ name.
+
+    Look-ups are by the C++ name because it is the stable one: the label can be renamed from the Remote
+    Control UI, and a preset re-exposing an entry after a level change keeps the stale one ("Name (1)").
+    Where a name is exposed more than once, ``function()`` / ``property()`` prefer an entry that is bound
+    to an object, then the first found (presets in the order given). ``functions`` / ``properties`` keep
+    every entry.
+    """
+
+    def __init__(self, functions: dict[str, list[ExposedFunction]], properties: dict[str, list[ExposedProperty]]):
+        self.functions = functions
+        self.properties = properties
+
+    @classmethod
+    def from_descriptions(cls, descriptions: dict[str, dict]) -> "PresetIndex":
+        """Build from ``GET /remote/preset/<name>`` bodies, keyed by preset name."""
+        functions: dict[str, list[ExposedFunction]] = {}
+        properties: dict[str, list[ExposedProperty]] = {}
+        for preset_name, body in descriptions.items():
+            preset = body.get("Preset", body) if isinstance(body, dict) else {}
+            for group in preset.get("Groups", []) or []:
+                for entry in group.get("ExposedFunctions", []) or []:
+                    underlying = entry.get("UnderlyingFunction") or {}
+                    name = underlying.get("Name")
+                    if not name:
+                        continue
+                    functions.setdefault(name, []).append(ExposedFunction(
+                        preset=preset_name,
+                        label=entry.get("DisplayName") or name,
+                        function=name,
+                        owners=_owners(entry),
+                        arguments=tuple(a.get("Name") for a in underlying.get("Arguments", []) or [] if a.get("Name")),
+                    ))
+                for entry in group.get("ExposedProperties", []) or []:
+                    underlying = entry.get("UnderlyingProperty") or {}
+                    name = underlying.get("Name")
+                    if not name:
+                        continue
+                    properties.setdefault(name, []).append(ExposedProperty(
+                        preset=preset_name,
+                        label=entry.get("DisplayName") or name,
+                        property=name,
+                        owners=_owners(entry),
+                    ))
+        return cls(functions, properties)
+
+    @classmethod
+    async def load(cls, rc: RemoteControlWebSocket, presets: Optional[Sequence[str]] = None,
+                   timeout: Optional[float] = None) -> "PresetIndex":
+        """Describe ``presets`` (default: every preset UE has) in one batch: two replies from UE in all."""
+        names = list(presets) if presets is not None else await rc.get_presets(timeout)
+        return cls.from_descriptions(await rc.describe_presets(names, timeout) if names else {})
+
+    @staticmethod
+    def _choose(entries: list) -> Any:
+        return next((e for e in entries if e.bound), entries[0]) if entries else None
+
+    def function(self, name: str) -> Optional[ExposedFunction]:
+        return self._choose(self.functions.get(name, []))
+
+    def property(self, name: str) -> Optional[ExposedProperty]:
+        return self._choose(self.properties.get(name, []))
+
+    def unbound(self) -> list[str]:
+        """C++ names of functions whose every entry is bound to nothing (calls to them reach no object)."""
+        return sorted(name for name, entries in self.functions.items()
+                      if all(e.owners is not None and not e.owners for e in entries))
+
+    def __repr__(self) -> str:
+        return f"PresetIndex({len(self.functions)} functions, {len(self.properties)} properties)"
+
+
+# ── events from a property ───────────────────────────────────────
+
+
+class SequencedEventFeed:
+    """
+    Turns successive values of an event-buffer property into each event once, in sequence order.
+
+    The property holds the engine's most recent events, each with a sequence number, plus the latest
+    number: ``{"latest_seq": N, "events": [{..., "seq": n}, ...]}`` (key names configurable; the value may
+    be that object or its JSON text). Because every value holds several events, events whose changes
+    coalesced into one notification are all delivered.
+
+    No I/O: ``baseline()`` sets where delivery starts (the engine's latest number when listening began, so
+    events from before are not replayed); ``feed()`` takes each new value. Values fed before the baseline
+    are held, and looked at again when it is set. ``reset()`` starts over, for a new connection.
+
+    A latest number lower than the cursor means the engine's sequence restarted (its level reloaded):
+    everything it now holds counts as new. Events that fell out of the buffer between two values are
+    reported once as a warning.
+    """
+
+    def __init__(self, on_event: Optional[Callable[[dict], Any]] = None, *, latest_key: str = "latest_seq",
+                 events_key: str = "events", seq_key: str = "seq", hold: int = 16):
+        self.on_event = on_event
+        self.latest_key, self.events_key, self.seq_key = latest_key, events_key, seq_key
+        self.hold = hold
+        self.cursor: Optional[int] = None
+        self.lost = 0  # events that fell out of the engine's buffer before they were seen
+        self._held: list[Any] = []
+
+    def parse(self, value: Any) -> Optional[tuple[int, list[dict]]]:
+        """A value -> ``(latest, events sorted by seq)``; None when it is not that shape."""
+        try:
+            data = json.loads(value) if isinstance(value, (str, bytes)) else value
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get(self.latest_key), (int, float)):
+            return None
+        events = [dict(e, **{self.seq_key: int(e[self.seq_key])}) for e in data.get(self.events_key) or []
+                  if isinstance(e, dict) and isinstance(e.get(self.seq_key), (int, float))]
+        return int(data[self.latest_key]), sorted(events, key=lambda e: e[self.seq_key])
+
+    def reset(self) -> None:
+        self.cursor = None
+        self._held = []
+
+    def baseline(self, latest: int) -> list[dict]:
+        """Start after ``latest``; returns (and delivers) the newer events among the values held until now."""
+        self.cursor = int(latest)
+        held, self._held = self._held, []
+        out: list[dict] = []
+        for value in held:
+            out += self.feed(value)
+        return out
+
+    def feed(self, value: Any) -> list[dict]:
+        """Take one value of the property; returns the events not delivered before, oldest first, after
+        passing each to ``on_event``."""
+        if self.cursor is None:
+            self._held = (self._held + [value])[-self.hold:]
+            return []
+        parsed = self.parse(value)
+        if parsed is None:
+            logger.warning("event feed: ignoring a value that is not {%s, %s}: %.200r",
+                           self.latest_key, self.events_key, value)
+            return []
+        latest, events = parsed
+        cursor = self.cursor
+        if latest < cursor:
+            logger.info("event feed: sequence went back (%d < %d): the engine restarted it", latest, cursor)
+            cursor = 0
+        new = [e for e in events if e[self.seq_key] > cursor]
+        if new and cursor > 0 and new[0][self.seq_key] > cursor + 1:
+            gone = new[0][self.seq_key] - cursor - 1
+            self.lost += gone
+            logger.warning("event feed: events %d..%d are gone (more between two values than the engine keeps)",
+                           cursor + 1, new[0][self.seq_key] - 1)
+        self.cursor = max(cursor, latest)
+        if self.on_event is not None:
+            for event in new:
+                try:
+                    self.on_event(event)
+                except Exception:
+                    logger.exception("event feed: on_event failed for %r", event)
+        return new
+
+
+class PropertyEventStream:
+    """
+    Events from an event-buffer property of a preset (see SequencedEventFeed), pushed by UE as notifications.
+
+    On every connection: find the property (by C++ name) in the presets, register its preset, read its
+    current value as the baseline, then deliver each event in later notifications once. The property's
+    preset entry can be missing or unbound for a moment after UE (re)starts -- its owner is still being
+    created -- so this looks again every ``retry`` seconds until it is there.
+
+    Args:
+        rc: The connection (started, or started later).
+        property_name: The property's C++ name (``UIEventsJson``), or an ExposedProperty to skip the look-up.
+        on_event: Called with each event dict, on rc's loop.
+        feed: A SequencedEventFeed to use (for other key names); its on_event is replaced by ``on_event``.
+        retry: Seconds between attempts while the property or its value cannot be found.
+    """
+
+    def __init__(self, rc: RemoteControlWebSocket, property_name: Union[str, ExposedProperty],
+                 on_event: Optional[Callable[[dict], Any]] = None, *, feed: Optional[SequencedEventFeed] = None,
+                 retry: float = 2.0):
+        self.rc = rc
+        self.property_name = property_name if isinstance(property_name, str) else property_name.property
+        self.exposed: Optional[ExposedProperty] = None if isinstance(property_name, str) else property_name
+        self._fixed = not isinstance(property_name, str)
+        self.feed = feed or SequencedEventFeed()
+        if on_event is not None:
+            self.feed.on_event = on_event
+        self.retry = retry
+        self.ready_generation = -1  # rc.generation the baseline was read on
+        self._ready = asyncio.Event()
+        self._early: list[tuple[str, dict]] = []  # notifications that came before the baseline
+        self._remove: Optional[Callable[[], None]] = None
+        self._task: Optional[asyncio.Task] = None
+
+    @property
+    def ready(self) -> bool:
+        """Listening on the current connection (baseline read)."""
+        return self.rc.connected and self.ready_generation == self.rc.generation
+
+    async def wait_ready(self, timeout: Optional[float] = None) -> None:
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout)
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"{self.property_name}: not listening within {timeout} s") from exc
+
+    def start(self) -> None:
+        """Begin (on the running loop): now if connected, and again on every new connection."""
+        if self._remove is None:
+            self._remove = self.rc.on_fields_changed(self._on_field)
+            self.rc.on_connect(lambda rc: self._restart())
+            self.rc.on_disconnect(lambda rc: self._ready.clear())
+        if self.rc.connected:
+            self._restart()
+
+    def stop(self) -> None:
+        if self._remove is not None:
+            self._remove()
+        if self._task is not None:
+            self._task.cancel()
+
+    def _restart(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self.feed.reset()
+        self._early = []
+        self._ready.clear()
+        self._task = asyncio.get_running_loop().create_task(self._set_up(self.rc.generation))
+
+    def _matches(self, preset: str, field: dict) -> bool:
+        exposed = self.exposed
+        return (exposed is not None and field.get("PropertyLabel") == exposed.label
+                and (not preset or preset == exposed.preset))
+
+    def _on_field(self, preset: str, field: dict) -> None:
+        if self.feed.cursor is None:
+            # No baseline yet (and maybe no look-up, so no telling which field is ours): kept, and sorted
+            # out once the baseline is read.
+            self._early = (self._early + [(preset, field)])[-64:]
+        elif self._matches(preset, field):
+            self.feed.feed(field.get("PropertyValue"))
+
+    async def _set_up(self, generation: int) -> None:
+        rc = self.rc
+        logged = False
+        while rc.connected and rc.generation == generation:
+            try:
+                if not self._fixed:
+                    index = await PresetIndex.load(rc)
+                    found = index.property(self.property_name)
+                    self.exposed = found if found is not None and found.bound else None
+                if self.exposed is not None:
+                    await rc.register_preset(self.exposed.preset)
+                    latest = None
+                    for value in await rc.get_preset_property(self.exposed.preset, self.exposed.label):
+                        parsed = self.feed.parse(value)
+                        if parsed is not None:
+                            latest = parsed[0] if latest is None else max(latest, parsed[0])
+                    if latest is not None and rc.generation == generation:
+                        self.feed.baseline(latest)
+                        early, self._early = self._early, []
+                        for preset, field in early:
+                            if self._matches(preset, field):
+                                self.feed.feed(field.get("PropertyValue"))
+                        self.ready_generation = generation
+                        self._ready.set()
+                        logger.info("%s: listening for events after %d (%s on preset %s)", self.property_name,
+                                    latest, self.exposed.label, self.exposed.preset)
+                        return
+                if not logged:
+                    logger.warning("%s: not exposed and bound on any preset, or its value is unreadable; retrying",
+                                   self.property_name)
+                    logged = True
+            except (ConnectionError, TimeoutError, RemoteControlWebSocketError) as exc:
+                if not logged:
+                    logger.warning("%s: set-up failed (%s); retrying", self.property_name, exc)
+                    logged = True
+            await asyncio.sleep(self.retry)
+
+
+# ── for synchronous code ─────────────────────────────────────────
+
+
+class RemoteControlThread:
+    """
+    A RemoteControlWebSocket on its own event loop, in a daemon thread, for synchronous code.
+
+    ``object_call`` does not wait (it returns a concurrent.futures.Future of whether it was sent);
+    ``request`` / ``batch`` / ``load_index`` block until UE replies. Callbacks (``watch_events``'
+    on_event, listeners added through ``rc``) run on the background thread.
+    """
+
+    def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_WS_PORT, *, connect_timeout: Optional[float] = 5.0,
+                 **options: Any):
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, name="ramms-rc-websocket", daemon=True)
+        self._thread.start()
+        self.rc: RemoteControlWebSocket = self.call(self._make(host, port, options))
+        self.connect_timeout = connect_timeout
+        self._streams: list[PropertyEventStream] = []
+
+    @staticmethod
+    async def _make(host: str, port: int, options: dict) -> RemoteControlWebSocket:
+        rc = RemoteControlWebSocket(host, port, **options)
+        rc.start()
+        return rc
+
+    def call(self, coro: Awaitable, timeout: Optional[float] = None) -> Any:
+        """Run a coroutine on the background loop and wait for its result."""
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
+
+    def submit(self, coro: Awaitable) -> concurrent.futures.Future:
+        """Run a coroutine on the background loop without waiting."""
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    @property
+    def connected(self) -> bool:
+        return self.rc.connected
+
+    def wait_connected(self, timeout: Optional[float] = None) -> None:
+        self.call(self.rc.wait_connected(timeout))
+
+    def object_call(self, object_path: str, function: str, parameters: Optional[dict] = None,
+                    transaction: bool = False) -> concurrent.futures.Future:
+        return self.submit(self.rc.object_call(object_path, function, parameters, transaction))
+
+    def object_call_all(self, object_paths: Iterable[str], function: str, parameters: Optional[dict] = None,
+                        transaction: bool = False) -> concurrent.futures.Future:
+        return self.submit(self.rc.object_call_all(list(object_paths), function, parameters, transaction))
+
+    def request(self, verb: str, url: str, body: Any = None, timeout: Optional[float] = None) -> RemoteResponse:
+        self._wait_for_connection()
+        return self.call(self.rc.request(verb, url, body, timeout))
+
+    def batch(self, requests: Sequence[tuple[str, str, Any]], timeout: Optional[float] = None) -> list[RemoteResponse]:
+        self._wait_for_connection()
+        return self.call(self.rc.batch(list(requests), timeout))
+
+    def load_index(self, presets: Optional[Sequence[str]] = None, timeout: Optional[float] = None) -> PresetIndex:
+        self._wait_for_connection()
+        return self.call(PresetIndex.load(self.rc, presets, timeout))
+
+    def watch_events(self, property_name: Union[str, ExposedProperty], on_event: Callable[[dict], Any],
+                     wait: Optional[float] = None, **options: Any) -> PropertyEventStream:
+        """Start a PropertyEventStream; with ``wait``, block up to that long until it is listening."""
+        async def start() -> PropertyEventStream:
+            stream = PropertyEventStream(self.rc, property_name, on_event, **options)
+            stream.start()
+            return stream
+        stream = self.call(start())
+        self._streams.append(stream)
+        if wait is not None:
+            self.call(stream.wait_ready(wait))
+        return stream
+
+    def _wait_for_connection(self) -> None:
+        if not self.rc.connected and self.connect_timeout is not None:
+            self.wait_connected(self.connect_timeout)
+
+    def close(self) -> None:
+        if not self._loop.is_running():
+            return
+        for stream in self._streams:
+            self._loop.call_soon_threadsafe(stream.stop)
+        try:
+            self.call(self.rc.close(), timeout=5.0)
+        finally:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join(timeout=5.0)
+
+    def __enter__(self) -> "RemoteControlThread":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
