@@ -262,6 +262,10 @@ class RemoteControlWebSocket:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, self.max_reconnect_delay)
                 continue
+            if self._closing:
+                # close() ran while the handshake was under way, so it saw no socket to close.
+                await self._close_quietly(ws)
+                break
             delay, logged_down = self.reconnect_delay, False
             self._ws = ws
             self.generation += 1
@@ -286,10 +290,20 @@ class RemoteControlWebSocket:
                 self._ws = None
                 self._connected_event().clear()
                 self._fail_pending("WebSocket disconnected")
+                # Closed, not just forgotten -- also when this task is cancelled (close() timing out, or the
+                # task start() returned being cancelled).
+                await self._close_quietly(ws)
             for callback in list(self._on_disconnect):
                 await _invoke(callback, self)
             if not self._closing:
                 await asyncio.sleep(delay)
+
+    @staticmethod
+    async def _close_quietly(ws: Any) -> None:
+        try:
+            await asyncio.wait_for(ws.close(), 1.0)
+        except (Exception, asyncio.CancelledError):
+            pass
 
     def _connected_event(self) -> asyncio.Event:
         if self._connected is None:
@@ -349,12 +363,16 @@ class RemoteControlWebSocket:
                     _call_now(callback, message.get("PresetName") or "", field)
         return self.add_listener(listener)
 
-    def on_connect(self, callback: Callable[["RemoteControlWebSocket"], Any]) -> None:
-        """Call ``callback(self)`` on every new connection (after its presets are registered again)."""
+    def on_connect(self, callback: Callable[["RemoteControlWebSocket"], Any]) -> Callable[[], None]:
+        """Call ``callback(self)`` on every new connection (after its presets are registered again).
+        Returns a remover."""
         self._on_connect.append(callback)
+        return lambda: self._on_connect.remove(callback) if callback in self._on_connect else None
 
-    def on_disconnect(self, callback: Callable[["RemoteControlWebSocket"], Any]) -> None:
+    def on_disconnect(self, callback: Callable[["RemoteControlWebSocket"], Any]) -> Callable[[], None]:
+        """Call ``callback(self)`` each time a connection ends. Returns a remover."""
         self._on_disconnect.append(callback)
+        return lambda: self._on_disconnect.remove(callback) if callback in self._on_disconnect else None
 
     # ── sending ──────────────────────────────────────────────────
 
@@ -674,6 +692,11 @@ class SequencedEventFeed:
         self.lost = 0  # events that fell out of the engine's buffer before they were seen
         self._held: list[Any] = []
 
+    def spawn(self) -> "SequencedEventFeed":
+        """A new feed with the same keys, buffer size and on_event (for another owner's sequence)."""
+        return SequencedEventFeed(self.on_event, latest_key=self.latest_key, events_key=self.events_key,
+                                  seq_key=self.seq_key, hold=self.hold)
+
     def parse(self, value: Any) -> Optional[tuple[int, list[dict]]]:
         """A value -> ``(latest, events sorted by seq)``; None when it is not that shape."""
         try:
@@ -722,7 +745,7 @@ class SequencedEventFeed:
             logger.info("event feed: sequence went back (%d < %d): the engine restarted it", latest, cursor)
             cursor = 0
         new = [e for e in events if e[self.seq_key] > cursor]
-        if new and cursor > 0 and new[0][self.seq_key] > cursor + 1:
+        if new and new[0][self.seq_key] > cursor + 1:  # from 0 too: a baseline or restart at 0 is a real start
             gone = new[0][self.seq_key] - cursor - 1
             self.lost += gone
             logger.warning("event feed: events %d..%d are gone (more between two values than the engine keeps)",
@@ -746,11 +769,17 @@ class PropertyEventStream:
     preset entry can be missing or unbound for a moment after UE (re)starts -- its owner is still being
     created -- so this looks again every ``retry`` seconds until it is there.
 
+    A preset entry can be bound to several objects, each with its own event counter: each owner's
+    sequence is followed on its own (``feeds``, by object path, from the ``ObjectPath`` of the baseline's
+    values and of each notification), so one owner's events never hide or replay another's. All of them
+    go to ``on_event``. With one owner, ``feed`` is its feed.
+
     Args:
         rc: The connection (started, or started later).
         property_name: The property's C++ name (``UIEventsJson``), or an ExposedProperty to skip the look-up.
         on_event: Called with each event dict, on rc's loop.
         feed: A SequencedEventFeed to use (for other key names); its on_event is replaced by ``on_event``.
+            Further owners get copies of it.
         retry: Seconds between attempts while the property or its value cannot be found.
     """
 
@@ -764,19 +793,27 @@ class PropertyEventStream:
         self.feed = feed or SequencedEventFeed()
         if on_event is not None:
             self.feed.on_event = on_event
+        self.feeds: dict[str, SequencedEventFeed] = {}  # owner object path -> its sequence ("" when unnamed)
         self.retry = retry
         self.ready_generation = -1  # rc.generation the baseline was read on
         self._ready = asyncio.Event()
+        self._baselined = False
         # Notifications before the baseline: (position received, preset, field).
         self._early: list[tuple[int, str, dict]] = []
-        self._remove: Optional[Callable[[], None]] = None
+        self._removers: list[Callable[[], None]] = []
         self._task: Optional[asyncio.Task] = None
         self._task_generation = -1
+        self._unknown_owners: set[str] = set()
 
     @property
     def ready(self) -> bool:
         """Listening on the current connection (baseline read)."""
         return self.rc.connected and self.ready_generation == self.rc.generation
+
+    @property
+    def lost(self) -> int:
+        """Events that fell out of an engine buffer before they were seen, over every owner."""
+        return sum(f.lost for f in self.feeds.values())
 
     async def wait_ready(self, timeout: Optional[float] = None) -> None:
         try:
@@ -785,19 +822,30 @@ class PropertyEventStream:
             raise TimeoutError(f"{self.property_name}: not listening within {timeout} s") from exc
 
     def start(self) -> None:
-        """Begin (on the running loop): now if connected, and again on every new connection."""
-        if self._remove is None:
-            self._remove = self.rc.on_fields_changed(self._on_field)
-            self.rc.on_connect(lambda rc: self._restart())
-            self.rc.on_disconnect(lambda rc: self._ready.clear())
+        """Begin (on the running loop): now if connected, and again on every new connection. After
+        ``stop()``, starts over."""
+        if not self._removers:
+            self._removers = [
+                self.rc.on_fields_changed(self._on_field),
+                self.rc.on_connect(lambda rc: self._restart()),
+                self.rc.on_disconnect(lambda rc: self._ready.clear()),
+            ]
         if self.rc.connected:
             self._restart()
 
     def stop(self) -> None:
-        if self._remove is not None:
-            self._remove()
+        """Stop listening: no more events, and no set-up on later connections, until ``start()``."""
+        for remove in self._removers:
+            remove()
+        self._removers = []
         if self._task is not None:
             self._task.cancel()
+        self._task = None
+        self._task_generation = -1
+        self.ready_generation = -1
+        self._baselined = False
+        self._early = []
+        self._ready.clear()
 
     def _restart(self) -> None:
         generation = self.rc.generation
@@ -809,6 +857,8 @@ class PropertyEventStream:
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self.feed.reset()
+        self.feeds = {}
+        self._baselined = False
         self._early = []
         self._ready.clear()
         self._task_generation = generation
@@ -819,13 +869,30 @@ class PropertyEventStream:
         return (exposed is not None and field.get("PropertyLabel") == exposed.label
                 and (not preset or preset == exposed.preset))
 
+    def _feed_for(self, field: dict) -> Optional[SequencedEventFeed]:
+        owner = field.get("ObjectPath") or ""
+        feed = self.feeds.get(owner)
+        if feed is None and len(self.feeds) == 1:
+            # One owner, named differently (or not at all) in the notification than in the baseline read.
+            feed = next(iter(self.feeds.values()))
+        if feed is None and owner not in self._unknown_owners:
+            self._unknown_owners.add(owner)
+            logger.warning("%s: ignoring notifications from %r, which the baseline did not cover (until the next "
+                           "connection)", self.property_name, owner)
+        return feed
+
+    def _take(self, field: dict) -> None:
+        feed = self._feed_for(field)
+        if feed is not None:
+            feed.feed(field.get("PropertyValue"))
+
     def _on_field(self, preset: str, field: dict) -> None:
-        if self.feed.cursor is None:
+        if not self._baselined:
             # No baseline yet (and maybe no look-up, so no telling which field is ours): kept, with when it
             # came, and sorted out once the baseline is read.
             self._early = (self._early + [(self.rc.received, preset, field)])[-64:]
         elif self._matches(preset, field):
-            self.feed.feed(field.get("PropertyValue"))
+            self._take(field)
 
     async def _set_up(self, generation: int) -> None:
         rc = self.rc
@@ -842,27 +909,37 @@ class PropertyEventStream:
                     self.exposed = found if found is not None and found.bound else None
                 if self.exposed is not None:
                     await rc.register_preset(self.exposed.preset)
-                    latest = None
                     reply = await rc.request("GET", f"/remote/preset/{self.exposed.preset}/property/"
                                                     f"{self.exposed.label}")
                     values = reply.body.get("PropertyValues", []) if reply.ok and isinstance(reply.body, dict) else []
+                    baselines: dict[str, int] = {}
                     for entry in values:
-                        parsed = self.feed.parse(entry.get("PropertyValue") if isinstance(entry, dict) else None)
+                        if not isinstance(entry, dict):
+                            continue
+                        parsed = self.feed.parse(entry.get("PropertyValue"))
                         if parsed is not None:
-                            latest = parsed[0] if latest is None else max(latest, parsed[0])
-                    if latest is not None and rc.generation == generation:
-                        self.feed.baseline(latest)
+                            baselines[entry.get("ObjectPath") or ""] = parsed[0]
+                    if baselines and rc.generation == generation:
+                        self.feeds = {}
+                        for owner, latest in baselines.items():
+                            feed = self.feed if not self.feeds else self.feed.spawn()
+                            feed.baseline(latest)
+                            self.feeds[owner] = feed
+                        self._unknown_owners = set()
+                        self._baselined = True
                         # A notification received before the reply was queued by UE before it read the value:
                         # the baseline already covers it (and a lower number in it is older, not a restart).
                         # Those after it are newer, and taken as any later one.
                         early, self._early = self._early, []
                         for received, preset, field in early:
                             if received > reply.received and self._matches(preset, field):
-                                self.feed.feed(field.get("PropertyValue"))
+                                self._take(field)
                         self.ready_generation = generation
                         self._ready.set()
-                        logger.info("%s: listening for events after %d (%s on preset %s)", self.property_name,
-                                    latest, self.exposed.label, self.exposed.preset)
+                        logger.info("%s: listening for events after %s (%s on preset %s)", self.property_name,
+                                    ", ".join(f"{latest}" + (f" on {owner}" if len(baselines) > 1 else "")
+                                              for owner, latest in baselines.items()),
+                                    self.exposed.label, self.exposed.preset)
                         return
                 if not logged:
                     logger.warning("%s: not exposed and bound on any preset, or its value is unreadable; retrying",

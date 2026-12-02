@@ -29,6 +29,7 @@ from ramms_tools.unreal_remote.websocket import (  # noqa: E402
 )
 
 RECEIVER = "/Game/Maps/Map_UI.Map_UI:PersistentLevel.RammsBridgeReceiver_1"
+SECOND = "/Game/Maps/Map_UI.Map_UI:PersistentLevel.RammsBridgeReceiver_2"
 POSE = "/Game/Maps/Map_UI.Map_UI:PersistentLevel.BP_Display_C_1.RammsSkeletalPose"
 LABEL = "UIEvents Json"
 
@@ -56,6 +57,7 @@ class FakeUE:
         self.events: list[dict] = []
         self.seq = 0
         self.events_bound = True
+        self.second = None  # with {"seq": n, "events": [...]}: UIEventsJson is also bound to SECOND, its own counter
         self.calls: list[dict] = []        # object.call parameters, in arrival order
         self.http: list[tuple[str, str]] = []  # (verb, url) of every tunnelled request (not batch sub-requests)
         self.delays: dict[str, float] = {}  # url -> seconds before its reply is queued (out of order)
@@ -75,7 +77,7 @@ class FakeUE:
                     function_entry("Update Detected Objects", "UpdateDetectedObjects", ["DetectedObjectsJSON"]),
                     function_entry("Poll UIEvents", "PollUIEvents", ["SinceSequence"]),
                 ], "ExposedProperties": [
-                    property_entry(LABEL, "UIEventsJson", (RECEIVER,) if self.events_bound else ()),
+                    property_entry(LABEL, "UIEventsJson", self.owners() if self.events_bound else ()),
                 ]},
                 {"Name": "UI", "ExposedFunctions": [
                     function_entry("Set All Joint Targets", "SetAllJointTargets", [], (POSE,) if self.events_bound else ()),
@@ -88,7 +90,12 @@ class FakeUE:
             ]}]}},
         }
 
-    def ui_events_value(self):
+    def owners(self):
+        return (RECEIVER, SECOND) if self.second is not None else (RECEIVER,)
+
+    def ui_events_value(self, owner=RECEIVER):
+        if owner == SECOND:
+            return json.dumps({"latest_seq": self.second["seq"], "events": self.second["events"][-16:]})
         return json.dumps({"latest_seq": self.seq, "events": self.events[-16:]})
 
     # ── routes ──────────────────────────────────────────────────
@@ -110,7 +117,8 @@ class FakeUE:
         if url == f"/remote/preset/RCPS/property/{LABEL}":
             if not self.events_bound:
                 return 404, {"errorMessage": "Unable to resolve the preset field."}
-            return 200, {"PropertyValues": [{"ObjectPath": RECEIVER, "PropertyValue": self.ui_events_value()}]}
+            return 200, {"PropertyValues": [{"ObjectPath": o, "PropertyValue": self.ui_events_value(o)}
+                                            for o in self.owners()]}
         if url.startswith("/remote/preset/"):
             name = url[len("/remote/preset/"):]
             if name in self.descriptions():
@@ -179,18 +187,22 @@ class FakeUE:
 
     # ── engine-side events ─────────────────────────────────────
 
-    async def post(self, *events, notify=True):
+    async def post(self, *events, notify=True, owner=RECEIVER):
         """Post events; with notify, ONE notification for all of them (as when they share a frame)."""
         for event in events:
-            self.seq += 1
-            self.events.append(dict(event, seq=self.seq))
+            if owner == SECOND:
+                self.second["seq"] += 1
+                self.second["events"].append(dict(event, seq=self.second["seq"]))
+            else:
+                self.seq += 1
+                self.events.append(dict(event, seq=self.seq))
         if notify:
-            await self.notify()
+            await self.notify(owner)
 
-    async def notify(self):
+    async def notify(self, owner=RECEIVER):
         message = json.dumps({"Type": "PresetFieldsChanged", "PresetName": "RCPS", "PresetId": "x",
-                              "ChangedFields": [{"PropertyLabel": LABEL, "ObjectPath": RECEIVER, "Id": "y",
-                                                 "PropertyValue": self.ui_events_value()}],
+                              "ChangedFields": [{"PropertyLabel": LABEL, "ObjectPath": owner, "Id": "y",
+                                                 "PropertyValue": self.ui_events_value(owner)}],
                               "SequenceNumber": self.seq})
         for ws, presets in list(self.registered.items()):
             if "RCPS" in presets:
@@ -361,6 +373,15 @@ def test_feed_takes_a_restarted_sequence_as_new():
     assert feed.cursor == 2
 
 
+def test_feed_counts_events_lost_right_after_a_baseline_of_zero(caplog):
+    feed = SequencedEventFeed()
+    feed.baseline(0)
+    with caplog.at_level(logging.WARNING):
+        new = feed.feed(value(20, *range(5, 21)))
+    assert [e["seq"] for e in new] == list(range(5, 21))
+    assert feed.lost == 4 and "events 1..4 are gone" in caplog.text
+
+
 def test_feed_reports_events_that_fell_out_of_the_buffer(caplog):
     feed = SequencedEventFeed()
     feed.baseline(1)
@@ -501,6 +522,10 @@ def test_feed_skips_held_values_older_than_the_baseline():
     for latest in (9, 10, 11):
         feed.feed(value(latest, *range(max(1, latest - 3), latest + 1)))
     assert [e["seq"] for e in feed.baseline(10)] == [11]  # 9 is older, not a restart
+    assert feed.cursor == 11 and feed.lost == 0
+    feed = SequencedEventFeed()
+    feed.feed(value(4, 3, 4))                 # the review's case: held 4, baseline 5
+    assert feed.baseline(5) == [] and feed.cursor == 5  # nothing replayed, the cursor not moved back
 
 
 def test_the_connection_index_is_read_once_shared_and_again_after_a_reconnect():
@@ -550,6 +575,124 @@ def test_preset_index_records_its_connection():
         assert not index.current(rc)
         await rc.close()
         await ue.stop()
+    asyncio.run(main())
+
+
+def test_each_owner_of_the_property_has_its_own_sequence():
+    """The property bound to two objects, each with its own counter: owner B's event 1 is not hidden by
+    owner A's, and different counters are not taken for a restart."""
+    async def main():
+        ue, rc = await connected_pair()
+        ue.second = {"seq": 7, "events": [{"button_id": f"b{n}", "seq": n} for n in range(1, 8)]}
+        got = []
+        stream = PropertyEventStream(rc, "UIEventsJson", got.append, retry=0.05)
+        stream.start()
+        await stream.wait_ready(3.0)
+        assert {o: f.cursor for o, f in stream.feeds.items()} == {RECEIVER: 0, SECOND: 7}
+        await ue.post({"button_id": "a1"})
+        await ue.post({"button_id": "b8"}, owner=SECOND)
+        await ue.post({"button_id": "a2"})
+        await until(lambda: len(got) == 3)
+        await asyncio.sleep(0.1)
+        assert [(e["button_id"], e["seq"]) for e in got] == [("a1", 1), ("b8", 8), ("a2", 2)]
+        assert stream.lost == 0
+        stream.stop()
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_a_stopped_stream_stays_stopped_and_can_start_again():
+    async def main():
+        ue, rc = await connected_pair()
+        got = []
+        stream = PropertyEventStream(rc, "UIEventsJson", got.append, retry=0.05)
+        stream.start()
+        await stream.wait_ready(3.0)
+        stream.stop()
+        reads = lambda: ue.http.count(("GET", f"/remote/preset/RCPS/property/{LABEL}"))
+        before = reads()
+        await ue.post({"button_id": "while stopped"})
+        await ue.drop_clients()
+        await until(lambda: rc.generation == 2 and rc.connected)
+        await asyncio.sleep(0.2)
+        assert reads() == before and not stream.ready and got == []  # no set-up for a stopped stream
+        stream.start()
+        await stream.wait_ready(3.0)
+        await ue.post({"button_id": "after start"})
+        await until(lambda: len(got) == 1)
+        assert got[0]["button_id"] == "after start"
+        stream.stop()
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_close_during_the_handshake_closes_the_socket(monkeypatch):
+    """close() while the handshake is under way sees no socket; the one the handshake then opens must be
+    closed, not left open after shutdown."""
+    import ramms_tools.unreal_remote.websocket as module
+
+    class Socket:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(10)
+
+    sockets = []
+
+    async def slow_connect(url, **options):
+        await asyncio.sleep(0.2)
+        sockets.append(Socket())
+        return sockets[-1]
+
+    monkeypatch.setattr(module.websockets, "connect", slow_connect)
+
+    async def main():
+        rc = RemoteControlWebSocket("127.0.0.1", 1, timeout=2.0)
+        task = rc.start()
+        await asyncio.sleep(0.05)
+        await rc.close()
+        await asyncio.sleep(0.3)
+        assert task.done() and len(sockets) == 1 and sockets[0].closed and not rc.connected
+    asyncio.run(main())
+
+
+def test_a_cancelled_connection_task_closes_its_socket(monkeypatch):
+    import ramms_tools.unreal_remote.websocket as module
+    sockets = []
+
+    class Socket:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(10)
+
+    async def connect(url, **options):
+        sockets.append(Socket())
+        return sockets[-1]
+
+    monkeypatch.setattr(module.websockets, "connect", connect)
+
+    async def main():
+        rc = RemoteControlWebSocket("127.0.0.1", 1)
+        task = rc.start()
+        await rc.wait_connected(1.0)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert sockets[0].closed and not rc.connected
     asyncio.run(main())
 
 
