@@ -678,7 +678,22 @@ PANEL_SCENARIOS = {
             buttons=[button(f"many:{i}", f"Button {i}", BUTTON_STYLES[i % len(BUTTON_STYLES)])
                      for i in range(8)],
         ),
-        "Long text and 8 buttons in every style -- check wrapping, clipping and layout.",
+        "Long text and 8 buttons in every style. The buttons go in rows (on a 720-wide\n"
+        "          portrait screen 3, 3 and 2), every label the same readable size and none\n"
+        "          of them over the message; the long title is cut at the panel's edge and\n"
+        "          the message scrolls. A single row of tiny labels drawn over the message is\n"
+        "          RAMMS_Panel before ramms-ui #81.",
+    ),
+    "long-message": (
+        panel(
+            title="A long message",
+            message=" ".join(f"Line {i}: a message far longer than the panel has room for, so it has to scroll."
+                             for i in range(1, 31)),
+            buttons=[button("long:ok", "OK"), button("long:cancel", "Cancel", "warning")],
+        ),
+        "The message scrolls (drag it, or use the mouse wheel) inside a panel that stops\n"
+        "          growing at its maximum height; OK and Cancel stay in view below it. A\n"
+        "          message running on under the buttons and off the panel is the failure.",
     ),
     "empty": (
         panel(),
@@ -1494,6 +1509,14 @@ def cmd_panel(client, args):
     client.update_panel(pan)
     print(f"pushed panel scenario {args.scenario!r}")
     print(f"  expect: {expectation}")
+    if getattr(args, "repeat", 0):
+        # The same panel again, every other time with its keys in another order, as producers resend.
+        reordered = dict(reversed(list(pan.items())))
+        for i in range(args.repeat):
+            time.sleep(args.interval)
+            client.update_panel(reordered if i % 2 == 0 else pan)
+        print(f"  sent it again {args.repeat} times, {args.interval:g} s apart: nothing may have flickered,\n"
+              "          a hovered or held button stayed so, and a scrolled message stayed where it was")
     print(f"  button_ids: {ids or '(none)'}")
     if args.wait and ids:
         return _await_button(client, ids, args.timeout, since=since)
@@ -3019,6 +3042,47 @@ def _walkthrough_styles(client, scenario):
         print(f"  {len(failures)} style check(s) failed -- see above")
 
 
+class PanelResender:
+    """Pushes one panel again and again, on a thread, until stopped.
+
+    For checking that a panel sent again -- as producers do all the time, the orchestrator when it
+    takes the UI back and an engine on every progress tick -- does not disturb the operator: nothing
+    may flicker, a hovered or held button must stay so, and a scrolled message must stay where it was.
+    Every other push has its keys in reverse order: the same panel, as different JSON text.
+    """
+
+    def __init__(self, client, pan, interval):
+        self.client, self.pan, self.interval = client, pan, interval
+        self.pushes = 0
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="panel-resender", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        reordered = dict(reversed(list(self.pan.items())))
+        while not self._stop.wait(self.interval):
+            try:
+                self.client.update_panel(reordered if self.pushes % 2 == 0 else self.pan)
+            except BridgeError as exc:
+                self.error = str(exc)
+                return
+            self.pushes += 1
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=5.0)
+        print(f"  the panel was sent again {self.pushes} times"
+              + (f"; stopped on an error: {self.error}" if self.error else ""))
+
+
+def _resend(client, args, scenario):
+    """Push a scenario's panel, then keep sending it until the step ends (the step stops it)."""
+    pan = PANEL_SCENARIOS[scenario][0]
+    client.update_panel(pan)
+    return PanelResender(client, pan, getattr(args, "resend_interval", 0.5))
+
+
 def _walkthrough_poi_tap(client, args):
     root = find_game_instance(client)
     if root is None:
@@ -3170,6 +3234,19 @@ def _walkthrough_steps(client, args):
          PANEL_SCENARIOS["error"][1], _panel_taps("error")),
         ("Layout stress", lambda: client.update_panel(PANEL_SCENARIOS["stress"][0]),
          PANEL_SCENARIOS["stress"][1], _panel_taps("stress")),
+        ("The same panel, sent again and again", lambda: _resend(client, args, "stress"),
+         f"The stress panel again every {getattr(args, 'resend_interval', 0.5):g} s, as producers resend panels\n"
+         "          (every other time with its keys in another order: the same panel). Hover\n"
+         "          over or hold a button, and scroll the message: NOTHING changes -- the\n"
+         "          button stays highlighted, no label or text redraws, the message stays\n"
+         "          where you scrolled it. A flash, or a message jumping back to the top, is\n"
+         "          the failure. Tap a button to go on.",
+         # For looking at, as long as it takes: not bounded by --timeout.
+         _panel_taps("stress")._replace(checked=False)),
+        ("Long message", lambda: _resend(client, args, "long-message"),
+         PANEL_SCENARIOS["long-message"][1] + "\n          It is sent again every "
+         f"{getattr(args, 'resend_interval', 0.5):g} s too: scroll it, and it stays where you leave it.",
+         _panel_taps("long-message")._replace(checked=False)),
         ("Button styles", lambda: _walkthrough_styles(client, "styles"),
          PANEL_SCENARIOS["styles"][1] + "\n          Tap \"unavailable\": today it still reports a press.",
          _panel_taps("styles")),
@@ -3285,22 +3362,27 @@ def _walkthrough_steps(client, args):
             # Taken before the push, so a tap that lands while the step is still pushing counts.
             since = None if args.no_taps else _current_sequence(client)
             try:
-                action()
+                running = action()
             except BridgeError as exc:
                 print(f"  FAILED: {exc}")
                 return 1
-            if taps.rebaseline and since is not None:
-                since = _current_sequence(client)
-            print(f"  expect: {expectation}")
-            if args.no_taps or not (_can_poll_stdin() or taps.checked):
-                # No taps wanted, or no terminal to notice Enter in while also watching for taps.
-                input("  press Enter to continue ")
-            elif _can_poll_stdin():
-                print(_step_prompt(taps))
-                _await_step(client, taps, since, args.timeout if taps.checked else None)
-            else:
-                print(f"  tap any of {list(taps.buttons)} (no tty: waiting up to {args.timeout:.0f}s)")
-                _await_step(client, taps, since, args.timeout)
+            try:
+                if taps.rebaseline and since is not None:
+                    since = _current_sequence(client)
+                print(f"  expect: {expectation}")
+                if args.no_taps or not (_can_poll_stdin() or taps.checked):
+                    # No taps wanted, or no terminal to notice Enter in while also watching for taps.
+                    input("  press Enter to continue ")
+                elif _can_poll_stdin():
+                    print(_step_prompt(taps))
+                    _await_step(client, taps, since, args.timeout if taps.checked else None)
+                else:
+                    print(f"  tap any of {list(taps.buttons)} (no tty: waiting up to {args.timeout:.0f}s)")
+                    _await_step(client, taps, since, args.timeout)
+            finally:
+                # A step that keeps something going for its duration (PanelResender) ends it here.
+                if hasattr(running, "stop"):
+                    running.stop()
         return 0
 
     try:
@@ -3432,7 +3514,9 @@ def main():
     p.add_argument("--scales", action="store_true",
                    help="push each pct as a 0.0-1.0 fraction then as 0-100; the bar must not move")
     p.add_argument("--interval", type=_positive_float, default=1.0,
-                   help="seconds between --advance updates")
+                   help="seconds between --advance updates, and between --repeat sends")
+    p.add_argument("--repeat", type=int, default=0,
+                   help="send the panel again this many times, --interval apart (a resent panel must not flicker)")
     p.add_argument("--wait", action="store_true", help="wait for a button press")
     p.add_argument("--timeout", type=float, default=60.0)
 
@@ -3513,6 +3597,8 @@ def main():
     p.add_argument("--no-taps", action="store_true", help="never wait for a tap")
     p.add_argument("--no-video", action="store_true",
                    help="do not stream synthetic frames during the walkthrough")
+    p.add_argument("--resend-interval", type=_positive_float, default=0.5,
+                   help="seconds between the panel resends in the resend steps")
 
     args = parser.parse_args()
     client = BridgeClient(args.host, args.port, preset=args.preset, verbose=args.verbose)

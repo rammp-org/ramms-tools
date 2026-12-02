@@ -183,6 +183,11 @@ def test_every_step_moves_on_from_a_panel_button_except_the_idle_panel(monkeypat
     assert operator.used["A POI tap dims the others"] == f"button:{NEXT_BUTTON}"
     assert operator.used["Wheels drive, then park"] == f"button:{NEXT_BUTTON}"
     assert "walkthrough complete" in out
+    # the resend steps go on from their panel's own buttons, and stop resending when they do
+    assert operator.used["The same panel, sent again and again"].startswith("button:many:")
+    assert operator.used["Long message"].startswith("button:long:")
+    assert out.count("the panel was sent again") == 2
+    assert not [t for t in ubt.threading.enumerate() if t.name == "panel-resender" and t.is_alive()]
 
 
 def test_steps_with_objects_on_screen_move_on_from_a_box_or_poi_tap(monkeypatch, screen, capsys):
