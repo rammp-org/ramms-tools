@@ -18,8 +18,16 @@ DERIVED_TOLERANCE_CM = 1.0   # against the position RammsUI must derive from the
 
 EDITOR_SCRIPT = r'''
 import json, unreal
-world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()
-out = {"error": "no play session: start PIE first"} if world is None else {}
+# The play session's world. In the editor it is PIE's (none while nothing plays). The editor binary run with
+# -game has Python but no editor subsystems: its only world is the game's, taken from its player controller.
+editor = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+if editor is not None:
+    world = editor.get_game_world()
+    out = {"error": "the editor is not playing: start PIE first"} if world is None else {}
+else:
+    world = next((pc.get_world() for pc in unreal.ObjectIterator(unreal.PlayerController)
+                  if "Default__" not in pc.get_path_name() and pc.get_world() is not None), None)
+    out = {"error": "no game world with a player controller in this -game session"} if world is None else {}
 if world is not None:
     receivers = [a for a in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.Actor)
                  if a.get_class().get_name() == "RammsStreamReceiver"]
