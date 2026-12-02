@@ -316,7 +316,7 @@ with the calls below they arrive in about 75 ms, once each.
 | `preset_call(preset, label, params)` | a preset function call through the tunnel (no owner path needed) | one |
 | `batch([(verb, url, body), ...])` | ONE tunnelled `/remote/batch` (UE's own WS `batch` message replies per request) | one |
 | `register_preset(name)` | `preset.register`, again on every reconnect | none; then `PresetFieldsChanged` as exposed properties change |
-| `PresetIndex.load(rc)` | `/remote/presets` + one batch describing them all | two |
+| `rc.index()` / `PresetIndex.load(rc)` | `/remote/presets` + one batch describing them all; `rc.index()` once per connection, shared | two |
 | `PropertyEventStream(rc, "UIEventsJson", on_event)` | look-up, `preset.register`, one property read per connection | notifications only |
 | `LatestWins().submit(key, send)` | per key, one send at a time, then only the newest asked for meanwhile | at most one outstanding per key |
 
@@ -330,7 +330,7 @@ async def main():
     await rc.wait_connected()
 
     # By C++ name: the preset label can be renamed, and object.call needs the bound objects anyway.
-    index = await PresetIndex.load(rc)
+    index = await rc.index()   # this connection's, shared; read again after a reconnect
     update = index.function("UpdateDetectedObjects")   # .preset, .label, .function, .owners, .arguments
     await rc.object_call_all(update.owners, update.function, {"DetectedObjectsJSON": json.dumps({"objects": []})})
 
@@ -369,10 +369,12 @@ What to know:
   its newest state waits, so discovery gets through. Send the `object_call`s
   through the same key once the owners are known, and an older preset call
   can't land after a newer object call.
-- **Load the `PresetIndex` again on every connection** (`rc.on_connect`;
-  `index.current(rc)` says whether it is this connection's). A restarted UE can
-  bind the same entries to objects at other paths, and an `object_call` to a
-  stale one fails without a word.
+- **Take owner paths from `await rc.index()`**: this connection's index, read
+  once and shared by every caller (the event stream included), and read again
+  on each new connection. A restarted UE can bind the same entries to objects
+  at other paths, and an `object_call` to a stale one fails without a word.
+  `PresetIndex.load(rc)` reads one now for the caller alone;
+  `index.current(rc)` says whether an index is this connection's.
 - **Play-in-editor: owner paths name the editor's level.** An `object_call` to
   one reaches the editor's copy of the object, which does not tick, and a
   property notification watches that copy. A `preset_call` is resolved into

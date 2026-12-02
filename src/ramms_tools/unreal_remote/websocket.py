@@ -60,7 +60,7 @@ Usage (asyncio):
     rc = RemoteControlWebSocket("127.0.0.1")
     rc.start()                                   # connects, and reconnects, in the background
     await rc.wait_connected()
-    index = await PresetIndex.load(rc)
+    index = await rc.index()                     # this connection's presets, read once and shared
     update = index.function("UpdateDetectedObjects")
     await rc.object_call_all(update.owners, update.function, {"DetectedObjectsJSON": "..."})
     stream = PropertyEventStream(rc, "UIEventsJson", on_event=print)
@@ -201,6 +201,7 @@ class RemoteControlWebSocket:
         self._pending: dict[int, asyncio.Future] = {}
         self._presets: dict[str, bool] = {}  # name -> IgnoreRemoteChanges
         self._registered: set[str] = set()  # registered on the current connection
+        self._index: Optional[tuple[int, asyncio.Future]] = None  # (generation, load) -- see index()
         self._listeners: list[Callback] = []
         self._on_connect: list[Callback] = []
         self._on_disconnect: list[Callback] = []
@@ -465,6 +466,26 @@ class RemoteControlWebSocket:
 
     # ── common reads ─────────────────────────────────────────────
 
+    async def index(self, refresh: bool = False, timeout: Optional[float] = None) -> "PresetIndex":
+        """What every preset exposes, for this connection: read once (two replies) and shared.
+
+        Callers asking at the same time join one read, later ones get the same index, and a new connection
+        reads it again -- so owner paths never outlive the UE session they came from. ``refresh=True``
+        reads it again now (joining a read already under way), e.g. while an entry is not bound yet. A
+        failed read is not kept: the next call tries again.
+        """
+        generation = self.generation
+        current = self._index
+        if current is not None and current[0] == generation:
+            load = current[1]
+            if not load.done():
+                return await asyncio.shield(load)
+            if not refresh and not load.cancelled() and load.exception() is None:
+                return load.result()
+        load = asyncio.get_running_loop().create_task(PresetIndex.load(self, timeout=timeout))
+        self._index = (generation, load)
+        return await asyncio.shield(load)
+
     async def get_presets(self, timeout: Optional[float] = None) -> list[str]:
         """Names of the presets UE has loaded."""
         reply = (await self.request("GET", "/remote/presets", timeout=timeout)).raise_for_error("list presets")
@@ -545,8 +566,9 @@ class PresetIndex:
 
     An index is what UE said when it was read. Its owner paths in particular are good for that UE session
     only: a restarted or reloaded UE can bind the same entries to objects at other paths, and an
-    ``object_call`` to a stale path fails without a word. Load it again on every connection
-    (``rc.on_connect``); ``generation`` says which connection it was read on.
+    ``object_call`` to a stale path fails without a word. ``rc.index()`` gives the current connection's,
+    shared; ``PresetIndex.load`` reads one now, for the caller alone. ``generation`` says which connection
+    it was read on.
     """
 
     def __init__(self, functions: dict[str, list[ExposedFunction]], properties: dict[str, list[ExposedProperty]],
@@ -808,10 +830,14 @@ class PropertyEventStream:
     async def _set_up(self, generation: int) -> None:
         rc = self.rc
         logged = False
+        attempt = 0
         while rc.connected and rc.generation == generation:
+            attempt += 1
             try:
                 if not self._fixed:
-                    index = await PresetIndex.load(rc)
+                    # This connection's index, shared with other callers; read again when retrying (the
+                    # property's owner may have been bound since).
+                    index = await rc.index(refresh=attempt > 1)
                     found = index.property(self.property_name)
                     self.exposed = found if found is not None and found.bound else None
                 if self.exposed is not None:
@@ -973,9 +999,13 @@ class RemoteControlThread:
         """``latest.submit(key, send)`` on the background loop; ``send`` is called there, when its turn comes."""
         self._loop.call_soon_threadsafe(self.latest.submit, key, send)
 
-    def load_index(self, presets: Optional[Sequence[str]] = None, timeout: Optional[float] = None) -> PresetIndex:
+    def load_index(self, presets: Optional[Sequence[str]] = None, timeout: Optional[float] = None,
+                   refresh: bool = False) -> PresetIndex:
+        """This connection's shared index (``rc.index``); with ``presets``, a fresh read of just those."""
         self._wait_for_connection()
-        return self.call(PresetIndex.load(self.rc, presets, timeout))
+        if presets is not None:
+            return self.call(PresetIndex.load(self.rc, presets, timeout))
+        return self.call(self.rc.index(refresh, timeout))
 
     def watch_events(self, property_name: Union[str, ExposedProperty], on_event: Callable[[dict], Any],
                      wait: Optional[float] = None, **options: Any) -> PropertyEventStream:

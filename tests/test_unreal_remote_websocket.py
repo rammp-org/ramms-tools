@@ -503,6 +503,43 @@ def test_feed_skips_held_values_older_than_the_baseline():
     assert [e["seq"] for e in feed.baseline(10)] == [11]  # 9 is older, not a restart
 
 
+def test_the_connection_index_is_read_once_shared_and_again_after_a_reconnect():
+    async def main():
+        ue, rc = await connected_pair(frame_rate=50.0)
+        got = []
+        stream = PropertyEventStream(rc, "UIEventsJson", got.append, retry=0.05)
+        stream.start()
+        first, second = await asyncio.gather(rc.index(), rc.index())  # with the stream's own look-up
+        await stream.wait_ready(3.0)
+        assert first is second and await rc.index() is first
+        assert ue.http.count(("GET", "/remote/presets")) == 1
+        assert (await rc.index(refresh=True)) is not first and ue.http.count(("GET", "/remote/presets")) == 2
+        await ue.drop_clients()
+        await until(lambda: rc.generation == 2 and rc.connected)
+        again = await rc.index()
+        assert again.current(rc) and not first.current(rc)
+        await stream.wait_ready(3.0)
+        assert ue.http.count(("GET", "/remote/presets")) == 3  # the new connection's one read, shared
+        stream.stop()
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_a_failed_index_read_is_not_kept():
+    async def main():
+        ue, rc = await connected_pair()
+        route = ue.route
+        ue.route = lambda verb, url, body: (500, {"errorMessage": "busy"}) if url == "/remote/presets" else route(verb, url, body)
+        with pytest.raises(Exception):
+            await rc.index()
+        ue.route = route
+        assert (await rc.index()).function("UpdatePanel") is not None
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
 def test_preset_index_records_its_connection():
     async def main():
         ue, rc = await connected_pair()
