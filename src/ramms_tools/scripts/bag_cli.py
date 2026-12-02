@@ -8,7 +8,7 @@ Usage:
     ramms-bag play BAG --rate 2 --start 30 --end 60 --loop
     ramms-bag play BAG --overlay segmentation  # the overlay slot shows the segmenter's masks (default: wrist)
     ramms-bag play BAG --positions derived     # no 3D from the tracker: RammsUI derives markers from depth
-    ramms-bag play BAG --verify                # afterwards, check where the 3D markers landed (editor PIE)
+    ramms-bag play BAG --verify                # afterwards, check where the 3D markers landed (PIE or -game)
     ramms-bag play BAG --dry-run               # no network: what would be sent
 
 BAG is a rosbag2 directory (sqlite3 .db3 files). A zipped bag has to be extracted first.
@@ -221,7 +221,8 @@ def main(argv=None):
     p.add_argument("--gripper-closed-rad", type=float, default=0.793,
                    help="the gripper knuckle angle that means closed (this robot's peaks at 0.793)")
     p.add_argument("--verify", action="store_true",
-                   help="afterwards, check the 3D markers landed where the bag says (editor PIE, via its Python)")
+                   help="afterwards, check the 3D markers landed where the bag says, through UE's Python: "
+                        "editor PIE, or the editor binary run with -game (a packaged build has no Python)")
     p.add_argument("--editor-project", default="RammpUI")
     p.add_argument("--dry-run", action="store_true", help="send nothing; print what would be sent")
     args = parser.parse_args(argv)

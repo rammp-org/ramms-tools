@@ -648,8 +648,8 @@ PANEL_SCENARIOS = {
         "          absent, normal, warning, valid: blue, white label\n"
         "          invalid: amber, dark label;  error: flat dark navy, white label\n"
         "          unavailable: blue, label at half opacity (still clickable)\n"
-        "          cancel: KNOWN FAILURE -- drawn like invalid and reading \"OPEN\", not\n"
-        "          \"cancel\": SetStyle's cancel branch is not connected to SetStyle_Cancel.\n"
+        "          cancel: charcoal, white label (until RammsUI #66 wired SetStyle's cancel\n"
+        "          branch, it was drawn like invalid and read \"OPEN\"; `styles` still checks)\n"
         "          Also check: warning looks the same as normal, though the contract\n"
         "          uses it for the Orchestrator's Cancel buttons. `styles` checks this.",
     ),

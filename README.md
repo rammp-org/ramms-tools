@@ -1001,13 +1001,15 @@ has to be extracted first; `ramms-bag` prints the `unzip` command.
    ```
    Select it before the masks arrive: changing the data stream drops the
    current frame until the next one comes.
-6. **Check it** (editor PIE only):
+6. **Check it** (editor PIE, or the editor binary run with `-game`; a packaged
+   build has no Python):
    ```bash
    ramms-bag play BAG --start 30 --end 40 --verify
    ramms-bag play BAG --start 30 --end 40 --positions derived --verify
    ```
-   `--verify` reads the world markers back through the editor's Python remote
-   execution, which RammpUI enables in `Config/DefaultEngine.ini`. It prints
+   `--verify` reads the world markers back through UE's Python remote
+   execution, which RammpUI enables in `Config/DefaultEngine.ini`: from the PIE
+   world in the editor, or from the game's own world under `-game`. It prints
    one line per check and exits non-zero if any fails.
 
 When something is missing:
@@ -1042,7 +1044,7 @@ When something is missing:
 - **On exit** (the end, Ctrl-C or an error) the UI is put back: detections are
   cleared, the overlay window closed and the joints restored.
 - **`--verify`** re-pushes the newest set of 3D objects and reads back, through
-  the editor's Python, where the world markers landed. Each must be within 1 cm
+  UE's Python, where the world markers landed. Each must be within 1 cm
   of the bag's own pose, composed with the stream receiver's transform. With
   `--positions derived`, within 1 cm of where RammsUI must derive it from the
   last depth frame sent (the distance to the tracker's own 3D centre is printed
