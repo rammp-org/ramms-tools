@@ -313,10 +313,12 @@ with the calls below they arrive in about 75 ms, once each.
 |---|---|---|
 | `object_call(path, function, params)` | WS `object.call`, by the UFUNCTION's C++ name | none (a failure shows only in UE's log, as `WebSocket Function call failed`) |
 | `request(verb, url, body)` | one request through the `http` tunnel, matched to its reply by `RequestId` | one |
+| `preset_call(preset, label, params)` | a preset function call through the tunnel (no owner path needed) | one |
 | `batch([(verb, url, body), ...])` | ONE tunnelled `/remote/batch` (UE's own WS `batch` message replies per request) | one |
 | `register_preset(name)` | `preset.register`, again on every reconnect | none; then `PresetFieldsChanged` as exposed properties change |
 | `PresetIndex.load(rc)` | `/remote/presets` + one batch describing them all | two |
 | `PropertyEventStream(rc, "UIEventsJson", on_event)` | look-up, `preset.register`, one property read per connection | notifications only |
+| `LatestWins().submit(key, send)` | per key, one send at a time, then only the newest asked for meanwhile | at most one outstanding per key |
 
 ```python
 import asyncio, json
@@ -357,6 +359,27 @@ with RemoteControlThread("127.0.0.1") as rc:
 
 What to know:
 
+- **Anything UE replies to, sent at a rate, goes through a `LatestWins`.** Until
+  an `object_call` target is known (UE still starting, discovery not done) the
+  only way in is a call UE answers, such as `preset_call`. Fired at the rate
+  inputs come in (40 + 10 a second against RammpUI at 24 FPS) the replies
+  queued faster than UE sent them, until discovery's own replies came later
+  than its timeout and nothing resolved again on that connection. Through
+  `LatestWins`, keyed by function, each key has one reply outstanding and only
+  its newest state waits, so discovery gets through. Send the `object_call`s
+  through the same key once the owners are known, and an older preset call
+  can't land after a newer object call.
+- **Load the `PresetIndex` again on every connection** (`rc.on_connect`;
+  `index.current(rc)` says whether it is this connection's). A restarted UE can
+  bind the same entries to objects at other paths, and an `object_call` to a
+  stale one fails without a word.
+- **Play-in-editor: owner paths name the editor's level.** An `object_call` to
+  one reaches the editor's copy of the object, which does not tick, and a
+  property notification watches that copy. A `preset_call` is resolved into
+  the play world, so against PIE use preset calls (`ramms-ui-bridge-test`'s
+  `pie_path` maps a path into the play world). A packaged game or `-game` has
+  one world, and there the two agree.
+
 - **`object.call` is allow-listed like every remote function call**: the
   function's class needs its `CustomAllowedRemoteFunctionCalls` entry (next
   section), exactly as for `/remote/object/call` and preset calls -- so a
@@ -371,7 +394,11 @@ What to know:
   value carries several events, events that change the property within one
   notification interval (which UE sends as one notification) all arrive. A
   sequence that goes back (the level reloaded) starts over; events that fell
-  out of the buffer between two notifications are logged.
+  out of the buffer between two notifications are logged. The baseline is
+  exact: UE sends a client's messages in the order it queues them, so a
+  notification received before the baseline read's reply is already covered
+  by it (even when it carries a lower number -- an older value, not a
+  restart), and every one after it is taken.
 - **Notification timing** is project config: UE sends notifications every
   `WebControl.FramesBetweenPropertyNotifications` frames and, in a packaged game,
   notices a changed property by watching it every

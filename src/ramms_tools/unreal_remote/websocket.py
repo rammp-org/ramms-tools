@@ -38,8 +38,20 @@ spends UE's replies only where an answer is needed:
   ``{"latest_seq": N, "events": [{..., "seq": n}, ...]}``). Each event is
   delivered once, in order, even when several changes coalesce into one
   notification, and events from before the connection are not replayed.
+- ``LatestWins`` sends, per key, one call at a time and only the newest of
+  those made meanwhile. Calls that UE answers (``preset_call``, before an
+  ``object_call`` target is known) stay inside its budget that way at any
+  caller rate: unpaced, 40 + 10 tunnelled calls a second against RammpUI at
+  24 FPS queued replies until discovery timed out, and nothing resolved on
+  that connection again.
 - ``RemoteControlThread`` runs all of this on a background thread for
   synchronous code.
+
+Owner paths are read from the presets, so they name the EDITOR's level: in
+play-in-editor, an ``object_call`` to one reaches the editor's copy of the
+object, which does not tick, and a notification watches that copy too. A
+preset call (``preset_call``) is resolved into the play world by UE. Against
+a packaged game or ``-game`` there is only one world and the two agree.
 
 Usage (asyncio):
 
@@ -76,7 +88,7 @@ import itertools
 import json
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence, Union
 
 try:
@@ -101,10 +113,17 @@ class RemoteControlWebSocketError(UnrealRemoteError):
 
 @dataclass(frozen=True)
 class RemoteResponse:
-    """UE's reply to one tunnelled HTTP request."""
+    """UE's reply to one tunnelled HTTP request.
+
+    ``received``: the reply's position among the messages received on its connection
+    (``RemoteControlWebSocket.received``). UE sends a client's messages in the order it queues them, so a
+    notification received before the reply was queued before UE handled the request, and one received
+    after it, after.
+    """
 
     code: int
     body: Any
+    received: int = dataclass_field(default=0, compare=False)
 
     @property
     def ok(self) -> bool:
@@ -123,6 +142,17 @@ class RemoteResponse:
         if not self.ok:
             raise RemoteControlWebSocketError(f"{what}: {self.error}")
         return self
+
+
+def _call_now(callback: Callback, *args: Any) -> None:
+    """Run a callback now; a coroutine it returns runs as a task. Logged, not raised."""
+    try:
+        result = callback(*args)
+    except Exception:
+        logger.exception("Remote Control WebSocket callback %r failed", callback)
+        return
+    if inspect.isawaitable(result):
+        asyncio.get_running_loop().create_task(_invoke(lambda: result))
 
 
 async def _invoke(callback: Callback, *args: Any) -> None:
@@ -160,6 +190,9 @@ class RemoteControlWebSocket:
         self.max_reconnect_delay = max_reconnect_delay
         # Bumped on every new connection: lets a caller tell "still the connection I set up" from a new one.
         self.generation = 0
+        # Messages received on the current connection. Inside a listener: the position of the message being
+        # handled (listeners run as each message arrives, in order).
+        self.received = 0
         self._ws: Any = None
         self._task: Optional[asyncio.Task] = None
         self._closing = False
@@ -231,6 +264,7 @@ class RemoteControlWebSocket:
             delay, logged_down = self.reconnect_delay, False
             self._ws = ws
             self.generation += 1
+            self.received = 0
             self._registered = set()
             logger.info("Remote Control WebSocket connected to %s", self.url)
             try:
@@ -276,20 +310,26 @@ class RemoteControlWebSocket:
             return
         if not isinstance(message, dict):
             return
+        self.received += 1
         if "ResponseCode" in message:
             # A reply: matched to its request by the RequestId UE echoes. A reply nobody waits for (its request
             # timed out) is dropped rather than kept.
             future = self._pending.pop(message.get("RequestId"), None)
             if future is not None and not future.done():
-                future.set_result(RemoteResponse(int(message.get("ResponseCode") or 0), message.get("ResponseBody")))
+                future.set_result(RemoteResponse(int(message.get("ResponseCode") or 0), message.get("ResponseBody"),
+                                                 self.received))
             return
         for listener in list(self._listeners):
-            asyncio.get_running_loop().create_task(_invoke(listener, message))
+            _call_now(listener, message)
 
     # ── callbacks ────────────────────────────────────────────────
 
     def add_listener(self, callback: Callable[[dict], Any]) -> Callable[[], None]:
-        """Call ``callback(message)`` for every message from UE that is not a reply. Returns a remover."""
+        """Call ``callback(message)`` for every message from UE that is not a reply. Returns a remover.
+
+        Listeners run as each message arrives, in order, on the connection's loop, so ``self.received`` is
+        that message's position; keep them short. One that returns a coroutine has it run as a task.
+        """
         self._listeners.append(callback)
         return lambda: self._listeners.remove(callback) if callback in self._listeners else None
 
@@ -300,12 +340,12 @@ class RemoteControlWebSocket:
         notification can carry several fields, and several changes of one field within a notification
         interval arrive as one, with the last value.
         """
-        async def listener(message: dict) -> None:
+        def listener(message: dict) -> None:
             if message.get("Type") != "PresetFieldsChanged":
                 return
             for field in message.get("ChangedFields") or []:
                 if isinstance(field, dict):
-                    await _invoke(callback, message.get("PresetName") or "", field)
+                    _call_now(callback, message.get("PresetName") or "", field)
         return self.add_listener(listener)
 
     def on_connect(self, callback: Callable[["RemoteControlWebSocket"], Any]) -> None:
@@ -345,6 +385,17 @@ class RemoteControlWebSocket:
         for path in object_paths:
             sent += bool(await self.object_call(path, function, parameters, transaction))
         return sent
+
+    async def preset_call(self, preset: str, label: str, parameters: Optional[dict] = None, transaction: bool = False,
+                          timeout: Optional[float] = None) -> RemoteResponse:
+        """Call a function through the preset that exposes it, by its label, tunnelled: UE replies.
+
+        Needs no owner path, is resolved into the play world in play-in-editor, and reports a failure --
+        but each one costs one of UE's messages. For calls made at a rate, use ``object_call`` once the
+        owners are known, and send any of these through a LatestWins until then.
+        """
+        return await self.request("PUT", f"/remote/preset/{preset}/function/{label}",
+                                  {"Parameters": parameters or {}, "GenerateTransaction": bool(transaction)}, timeout)
 
     async def request(self, verb: str, url: str, body: Any = None, timeout: Optional[float] = None) -> RemoteResponse:
         """One HTTP request through the WS ``"http"`` tunnel, and UE's reply to it.
@@ -491,11 +542,22 @@ class PresetIndex:
     Where a name is exposed more than once, ``function()`` / ``property()`` prefer an entry that is bound
     to an object, then the first found (presets in the order given). ``functions`` / ``properties`` keep
     every entry.
+
+    An index is what UE said when it was read. Its owner paths in particular are good for that UE session
+    only: a restarted or reloaded UE can bind the same entries to objects at other paths, and an
+    ``object_call`` to a stale path fails without a word. Load it again on every connection
+    (``rc.on_connect``); ``generation`` says which connection it was read on.
     """
 
-    def __init__(self, functions: dict[str, list[ExposedFunction]], properties: dict[str, list[ExposedProperty]]):
+    def __init__(self, functions: dict[str, list[ExposedFunction]], properties: dict[str, list[ExposedProperty]],
+                 generation: Optional[int] = None):
         self.functions = functions
         self.properties = properties
+        self.generation = generation
+
+    def current(self, rc: "RemoteControlWebSocket") -> bool:
+        """Read on rc's current connection."""
+        return rc.connected and self.generation == rc.generation
 
     @classmethod
     def from_descriptions(cls, descriptions: dict[str, dict]) -> "PresetIndex":
@@ -534,8 +596,11 @@ class PresetIndex:
     async def load(cls, rc: RemoteControlWebSocket, presets: Optional[Sequence[str]] = None,
                    timeout: Optional[float] = None) -> "PresetIndex":
         """Describe ``presets`` (default: every preset UE has) in one batch: two replies from UE in all."""
+        generation = rc.generation
         names = list(presets) if presets is not None else await rc.get_presets(timeout)
-        return cls.from_descriptions(await rc.describe_presets(names, timeout) if names else {})
+        index = cls.from_descriptions(await rc.describe_presets(names, timeout) if names else {})
+        index.generation = generation
+        return index
 
     @staticmethod
     def _choose(entries: list) -> Any:
@@ -573,8 +638,9 @@ class SequencedEventFeed:
     are held, and looked at again when it is set. ``reset()`` starts over, for a new connection.
 
     A latest number lower than the cursor means the engine's sequence restarted (its level reloaded):
-    everything it now holds counts as new. Events that fell out of the buffer between two values are
-    reported once as a warning.
+    everything it now holds counts as new. That is only so for values taken after the baseline: a held
+    value is from before it, so one with a lower number is older than the baseline and is skipped, not a
+    restart. Events that fell out of the buffer between two values are reported as a warning.
     """
 
     def __init__(self, on_event: Optional[Callable[[dict], Any]] = None, *, latest_key: str = "latest_seq",
@@ -608,12 +674,16 @@ class SequencedEventFeed:
         held, self._held = self._held, []
         out: list[dict] = []
         for value in held:
-            out += self.feed(value)
+            out += self.feed(value, before_baseline=True)
         return out
 
-    def feed(self, value: Any) -> list[dict]:
+    def feed(self, value: Any, before_baseline: bool = False) -> list[dict]:
         """Take one value of the property; returns the events not delivered before, oldest first, after
-        passing each to ``on_event``."""
+        passing each to ``on_event``.
+
+        ``before_baseline``: the value was taken before the baseline was read (a held notification), so a
+        lower latest number than the cursor means it is older, not that the sequence restarted.
+        """
         if self.cursor is None:
             self._held = (self._held + [value])[-self.hold:]
             return []
@@ -624,6 +694,8 @@ class SequencedEventFeed:
             return []
         latest, events = parsed
         cursor = self.cursor
+        if latest <= cursor and before_baseline:
+            return []
         if latest < cursor:
             logger.info("event feed: sequence went back (%d < %d): the engine restarted it", latest, cursor)
             cursor = 0
@@ -673,9 +745,11 @@ class PropertyEventStream:
         self.retry = retry
         self.ready_generation = -1  # rc.generation the baseline was read on
         self._ready = asyncio.Event()
-        self._early: list[tuple[str, dict]] = []  # notifications that came before the baseline
+        # Notifications before the baseline: (position received, preset, field).
+        self._early: list[tuple[int, str, dict]] = []
         self._remove: Optional[Callable[[], None]] = None
         self._task: Optional[asyncio.Task] = None
+        self._task_generation = -1
 
     @property
     def ready(self) -> bool:
@@ -704,12 +778,19 @@ class PropertyEventStream:
             self._task.cancel()
 
     def _restart(self) -> None:
+        generation = self.rc.generation
+        if self._task_generation == generation and (self.ready_generation == generation
+                                                     or (self._task is not None and not self._task.done())):
+            # Already listening, or setting up, on this connection (start() and the connect callback can both
+            # get here): a second baseline would reset the cursor under events already delivered.
+            return
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self.feed.reset()
         self._early = []
         self._ready.clear()
-        self._task = asyncio.get_running_loop().create_task(self._set_up(self.rc.generation))
+        self._task_generation = generation
+        self._task = asyncio.get_running_loop().create_task(self._set_up(generation))
 
     def _matches(self, preset: str, field: dict) -> bool:
         exposed = self.exposed
@@ -718,9 +799,9 @@ class PropertyEventStream:
 
     def _on_field(self, preset: str, field: dict) -> None:
         if self.feed.cursor is None:
-            # No baseline yet (and maybe no look-up, so no telling which field is ours): kept, and sorted
-            # out once the baseline is read.
-            self._early = (self._early + [(preset, field)])[-64:]
+            # No baseline yet (and maybe no look-up, so no telling which field is ours): kept, with when it
+            # came, and sorted out once the baseline is read.
+            self._early = (self._early + [(self.rc.received, preset, field)])[-64:]
         elif self._matches(preset, field):
             self.feed.feed(field.get("PropertyValue"))
 
@@ -736,15 +817,21 @@ class PropertyEventStream:
                 if self.exposed is not None:
                     await rc.register_preset(self.exposed.preset)
                     latest = None
-                    for value in await rc.get_preset_property(self.exposed.preset, self.exposed.label):
-                        parsed = self.feed.parse(value)
+                    reply = await rc.request("GET", f"/remote/preset/{self.exposed.preset}/property/"
+                                                    f"{self.exposed.label}")
+                    values = reply.body.get("PropertyValues", []) if reply.ok and isinstance(reply.body, dict) else []
+                    for entry in values:
+                        parsed = self.feed.parse(entry.get("PropertyValue") if isinstance(entry, dict) else None)
                         if parsed is not None:
                             latest = parsed[0] if latest is None else max(latest, parsed[0])
                     if latest is not None and rc.generation == generation:
                         self.feed.baseline(latest)
+                        # A notification received before the reply was queued by UE before it read the value:
+                        # the baseline already covers it (and a lower number in it is older, not a restart).
+                        # Those after it are newer, and taken as any later one.
                         early, self._early = self._early, []
-                        for preset, field in early:
-                            if self._matches(preset, field):
+                        for received, preset, field in early:
+                            if received > reply.received and self._matches(preset, field):
                                 self.feed.feed(field.get("PropertyValue"))
                         self.ready_generation = generation
                         self._ready.set()
@@ -762,6 +849,61 @@ class PropertyEventStream:
             await asyncio.sleep(self.retry)
 
 
+# ── pacing ───────────────────────────────────────────────────────
+
+
+class LatestWins:
+    """
+    Per key, one send at a time; of the sends asked for meanwhile, only the newest goes next.
+
+    For inputs that each carry the whole current state (detections, joint targets, a panel), where an
+    intermediate one is not worth sending. With sends that wait for UE's reply (``preset_call``,
+    ``request``), each key has at most one reply outstanding however often it is called, so the caller
+    stays inside UE's one-message-per-frame budget. Sends UE does not answer (``object_call``) can go
+    through the same key, which keeps that key's sends in call order whichever kind each is -- e.g. a
+    preset call while the owner is unknown, then object calls -- and an older one never lands after a
+    newer one.
+
+    ``send`` is a callable returning an awaitable, called when its turn comes. A send that raises is
+    logged and the next one goes. ``submit`` must be called on the loop (from another thread:
+    ``RemoteControlThread.submit_latest``).
+    """
+
+    def __init__(self) -> None:
+        self._pending: dict[Any, Callable[[], Awaitable[Any]]] = {}
+        self._running: dict[Any, asyncio.Task] = {}
+        self.superseded = 0  # sends replaced by a newer one before their turn
+
+    def submit(self, key: Any, send: Callable[[], Awaitable[Any]]) -> None:
+        if key in self._pending:
+            self.superseded += 1
+        self._pending[key] = send
+        if key not in self._running:
+            self._running[key] = asyncio.get_running_loop().create_task(self._drain(key))
+
+    def busy(self, key: Any) -> bool:
+        """A send for ``key`` is under way."""
+        return key in self._running
+
+    def drop(self, key: Any = None) -> None:
+        """Forget the waiting send for ``key`` (every key: None). One under way finishes."""
+        if key is None:
+            self._pending.clear()
+        else:
+            self._pending.pop(key, None)
+
+    async def _drain(self, key: Any) -> None:
+        try:
+            while key in self._pending:
+                send = self._pending.pop(key)
+                try:
+                    await send()
+                except Exception as exc:
+                    logger.debug("LatestWins: send for %r failed: %r", key, exc)
+        finally:
+            self._running.pop(key, None)
+
+
 # ── for synchronous code ─────────────────────────────────────────
 
 
@@ -770,8 +912,9 @@ class RemoteControlThread:
     A RemoteControlWebSocket on its own event loop, in a daemon thread, for synchronous code.
 
     ``object_call`` does not wait (it returns a concurrent.futures.Future of whether it was sent);
-    ``request`` / ``batch`` / ``load_index`` block until UE replies. Callbacks (``watch_events``'
-    on_event, listeners added through ``rc``) run on the background thread.
+    ``request`` / ``batch`` / ``preset_call`` / ``load_index`` block until UE replies; ``submit_latest``
+    queues a send on ``latest`` (a LatestWins) and returns at once. Callbacks (``watch_events``' on_event,
+    listeners added through ``rc``) run on the background thread.
     """
 
     def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_WS_PORT, *, connect_timeout: Optional[float] = 5.0,
@@ -781,6 +924,7 @@ class RemoteControlThread:
         self._thread.start()
         self.rc: RemoteControlWebSocket = self.call(self._make(host, port, options))
         self.connect_timeout = connect_timeout
+        self.latest = LatestWins()
         self._streams: list[PropertyEventStream] = []
 
     @staticmethod
@@ -819,6 +963,15 @@ class RemoteControlThread:
     def batch(self, requests: Sequence[tuple[str, str, Any]], timeout: Optional[float] = None) -> list[RemoteResponse]:
         self._wait_for_connection()
         return self.call(self.rc.batch(list(requests), timeout))
+
+    def preset_call(self, preset: str, label: str, parameters: Optional[dict] = None, transaction: bool = False,
+                    timeout: Optional[float] = None) -> RemoteResponse:
+        self._wait_for_connection()
+        return self.call(self.rc.preset_call(preset, label, parameters, transaction, timeout))
+
+    def submit_latest(self, key: Any, send: Callable[[], Awaitable[Any]]) -> None:
+        """``latest.submit(key, send)`` on the background loop; ``send`` is called there, when its turn comes."""
+        self._loop.call_soon_threadsafe(self.latest.submit, key, send)
 
     def load_index(self, presets: Optional[Sequence[str]] = None, timeout: Optional[float] = None) -> PresetIndex:
         self._wait_for_connection()

@@ -3,7 +3,8 @@
 FakeUE speaks the parts of the protocol the module uses, in UE 5.8's shapes: the "http" tunnel (replies
 carry the RequestId at the top level), "/remote/batch" (one reply for all), "object.call" (no reply),
 "preset.register", and PresetFieldsChanged notifications of an event-buffer property shaped like
-RammsUI's RammsBridgeReceiver.UIEventsJson.
+RammsUI's RammsBridgeReceiver.UIEventsJson. Like UE it sends each client's messages in the order it
+queued them, and with frame_rate set, at most one per frame.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import pytest
 websockets = pytest.importorskip("websockets")
 
 from ramms_tools.unreal_remote.websocket import (  # noqa: E402
+    LatestWins,
     PresetIndex,
     PropertyEventStream,
     RemoteControlThread,
@@ -47,13 +49,17 @@ def property_entry(label, name, bound_to=(RECEIVER,)):
 
 
 class FakeUE:
-    def __init__(self):
+    def __init__(self, frame_rate=None):
+        self.frame_rate = frame_rate      # None: send at once; else one queued message per client per frame
+        self.outboxes: dict[object, asyncio.Queue] = {}
+        self.max_outbox = 0
         self.events: list[dict] = []
         self.seq = 0
         self.events_bound = True
         self.calls: list[dict] = []        # object.call parameters, in arrival order
         self.http: list[tuple[str, str]] = []  # (verb, url) of every tunnelled request (not batch sub-requests)
-        self.delays: dict[str, float] = {}
+        self.delays: dict[str, float] = {}  # url -> seconds before its reply is queued (out of order)
+        self.preset_calls: list[str] = []
         self.drop_ids: set[int] = set()    # batch sub-request ids to leave unanswered
         self.registered: dict[object, set[str]] = {}
         self.server = None
@@ -72,7 +78,7 @@ class FakeUE:
                     property_entry(LABEL, "UIEventsJson", (RECEIVER,) if self.events_bound else ()),
                 ]},
                 {"Name": "UI", "ExposedFunctions": [
-                    function_entry("Set All Joint Targets", "SetAllJointTargets", [], (POSE,)),
+                    function_entry("Set All Joint Targets", "SetAllJointTargets", [], (POSE,) if self.events_bound else ()),
                 ]},
             ]}},
             "RCP_Old": {"Preset": {"Name": "RCP_Old", "Groups": [{"Name": "G", "ExposedFunctions": [
@@ -98,7 +104,12 @@ class FakeUE:
                 code, rbody = self.route(sub["Verb"], sub["URL"], sub.get("Body"))
                 responses.append({"RequestId": sub["RequestId"], "ResponseCode": code, "ResponseBody": rbody})
             return 200, {"Responses": responses}
+        if url.startswith("/remote/preset/RCPS/function/"):
+            self.preset_calls.append(url.rsplit("/", 1)[-1])
+            return 200, {"ReturnedValues": [{}]}
         if url == f"/remote/preset/RCPS/property/{LABEL}":
+            if not self.events_bound:
+                return 404, {"errorMessage": "Unable to resolve the preset field."}
             return 200, {"PropertyValues": [{"ObjectPath": RECEIVER, "PropertyValue": self.ui_events_value()}]}
         if url.startswith("/remote/preset/"):
             name = url[len("/remote/preset/"):]
@@ -125,6 +136,8 @@ class FakeUE:
 
     async def _handler(self, ws, *args):
         self.registered[ws] = set()
+        outbox = self.outboxes[ws] = asyncio.Queue()
+        sender = asyncio.get_running_loop().create_task(self._send_loop(ws, outbox))
         try:
             async for raw in ws:
                 message = json.loads(raw)
@@ -137,13 +150,32 @@ class FakeUE:
                     self.registered[ws].add(params["PresetName"])
         finally:
             self.registered.pop(ws, None)
+            self.outboxes.pop(ws, None)
+            sender.cancel()
+
+    def _queue(self, ws, text):
+        outbox = self.outboxes.get(ws)
+        if outbox is not None:
+            outbox.put_nowait(text)
+            self.max_outbox = max(self.max_outbox, outbox.qsize())
+
+    async def _send_loop(self, ws, outbox):
+        while True:
+            text = await outbox.get()
+            if self.frame_rate:
+                await asyncio.sleep(1.0 / self.frame_rate)
+            try:
+                await ws.send(text)
+            except Exception:
+                return
 
     async def _reply(self, ws, params):
         self.http.append((params["Verb"], params["Url"]))
-        # Answered as UE does: read when the request is handled; only the reply is late.
+        delay = self.delays.get(params["Url"], 0)
+        if delay:
+            await asyncio.sleep(delay)
         code, body = self.route(params["Verb"], params["Url"], params.get("Body"))
-        await asyncio.sleep(self.delays.get(params["Url"], 0))
-        await ws.send(json.dumps({"RequestId": params["RequestId"], "ResponseCode": code, "ResponseBody": body}))
+        self._queue(ws, json.dumps({"RequestId": params["RequestId"], "ResponseCode": code, "ResponseBody": body}))
 
     # ── engine-side events ─────────────────────────────────────
 
@@ -162,7 +194,7 @@ class FakeUE:
                               "SequenceNumber": self.seq})
         for ws, presets in list(self.registered.items()):
             if "RCPS" in presets:
-                await ws.send(message)
+                self._queue(ws, message)
 
     def restart_sequence(self):
         self.seq, self.events = 0, []
@@ -176,8 +208,8 @@ async def until(predicate, timeout=3.0):
         await asyncio.sleep(0.01)
 
 
-async def connected_pair():
-    ue = await FakeUE().start()
+async def connected_pair(**fake):
+    ue = await FakeUE(**fake).start()
     rc = RemoteControlWebSocket("127.0.0.1", ue.port, timeout=2.0, reconnect_delay=0.05, max_reconnect_delay=0.1)
     rc.start()
     await rc.wait_connected(3.0)
@@ -402,19 +434,170 @@ def test_event_stream_waits_until_the_property_is_bound():
     asyncio.run(main())
 
 
-def test_event_stream_keeps_notifications_from_before_its_baseline():
+def test_event_stream_takes_events_queued_after_its_baseline_read():
     async def main():
-        ue, rc = await connected_pair()
-        await rc.register_preset("RCPS")
-        ue.delays[f"/remote/preset/RCPS/property/{LABEL}"] = 0.3  # the baseline read is slow ...
+        ue, rc = await connected_pair(frame_rate=50.0)  # replies take frames: the set-up spans several
         got = []
         stream = PropertyEventStream(rc, "UIEventsJson", got.append, retry=0.05)
         stream.start()
         await until(lambda: ("GET", f"/remote/preset/RCPS/property/{LABEL}") in ue.http)
-        await ue.post({"button_id": "during"})  # ... and an event comes meanwhile
+        await ue.post({"button_id": "during"})  # queued after the reply: newer than the baseline
         await stream.wait_ready(3.0)
         await until(lambda: len(got) == 1)
-        assert got[0]["button_id"] == "during"
+        assert got[0]["button_id"] == "during" and stream.feed.cursor == 1
+        await asyncio.sleep(0.1)
+        assert len(got) == 1
+        stream.stop()
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_event_stream_does_not_replay_a_notification_older_than_its_baseline():
+    """A notification queued before UE read the baseline can carry a LOWER latest_seq than the baseline.
+    That is an older value, not a restarted sequence, and its events must not be delivered."""
+    async def main():
+        ue, rc = await connected_pair(frame_rate=20.0)
+        await rc.register_preset("RCPS")
+        await until(lambda: any("RCPS" in p for p in ue.registered.values()))
+        got = []
+        stream = PropertyEventStream(rc, "UIEventsJson", got.append, retry=0.05)
+        stream.start()
+        await ue.post({"button_id": "old"})                # notified: latest_seq 1, ahead of the set-up's replies
+        await ue.post({"button_id": "older"}, notify=False)  # latest_seq 2 by the time UE reads the baseline
+        await stream.wait_ready(3.0)
+        assert stream.feed.cursor == 2
+        await ue.post({"button_id": "new"})
+        await until(lambda: len(got) == 1)
+        await asyncio.sleep(0.15)
+        assert [e["button_id"] for e in got] == ["new"]
+        stream.stop()
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_event_stream_sets_up_once_per_connection():
+    async def main():
+        ue, rc = await connected_pair()
+        got = []
+        stream = PropertyEventStream(rc, "UIEventsJson", got.append, retry=0.05)
+        stream.start()
+        await stream.wait_ready(3.0)
+        await ue.post({"button_id": "a"})
+        await until(lambda: len(got) == 1)
+        stream._restart()  # e.g. the connect callback arriving after start() already set up
+        await ue.post({"button_id": "b"})
+        await until(lambda: len(got) == 2)
+        assert ue.http.count(("GET", f"/remote/preset/RCPS/property/{LABEL}")) == 1
+        stream.stop()
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_feed_skips_held_values_older_than_the_baseline():
+    feed = SequencedEventFeed()
+    for latest in (9, 10, 11):
+        feed.feed(value(latest, *range(max(1, latest - 3), latest + 1)))
+    assert [e["seq"] for e in feed.baseline(10)] == [11]  # 9 is older, not a restart
+
+
+def test_preset_index_records_its_connection():
+    async def main():
+        ue, rc = await connected_pair()
+        index = await PresetIndex.load(rc)
+        assert index.generation == rc.generation and index.current(rc)
+        await ue.drop_clients()
+        await until(lambda: rc.generation == 2 and rc.connected)
+        assert not index.current(rc)
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+# ── staying inside UE's reply budget ─────────────────────────────
+
+
+def test_latest_wins_sends_one_at_a_time_and_only_the_newest():
+    async def main():
+        sent, gate = [], asyncio.Event()
+
+        def send(n):
+            async def go():
+                sent.append(n)
+                if n == 0:
+                    await gate.wait()
+            return go
+
+        latest = LatestWins()
+        latest.submit("objects", send(0))
+        await asyncio.sleep(0.01)  # 0 is under way ...
+        for n in range(1, 5):      # ... and these come meanwhile
+            latest.submit("objects", send(n))
+        latest.submit("joints", send(100))
+        await asyncio.sleep(0.05)
+        assert sent == [0, 100]  # "objects" 1..4 wait behind 0; another key is not held up
+        gate.set()
+        await until(lambda: not latest.busy("objects"))
+        assert sent == [0, 100, 4] and latest.superseded == 3
+    asyncio.run(main())
+
+
+def _input_load(rc, stop, latest=None):
+    """The UI bridge's rates: 40 detected-object pushes and 10 joint pushes a second, as preset calls."""
+    async def run():
+        n = 0
+        while not stop.is_set():
+            n += 1
+            calls = [("Update Detected Objects", {"DetectedObjectsJSON": str(n)})]
+            if n % 4 == 0:
+                calls.append(("Set All Joint Targets", {"Values": [float(n)]}))
+            for label, params in calls:
+                make = (lambda label=label, params=params: rc.preset_call("RCPS", label, params, timeout=5.0))
+                if latest is None:
+                    asyncio.get_running_loop().create_task(make())  # fire and forget
+                else:
+                    latest.submit(label, make)
+            await asyncio.sleep(0.025)
+    return asyncio.get_running_loop().create_task(run())
+
+
+def test_unpaced_preset_calls_outrun_a_slower_engine():
+    async def main():
+        # 12 frames a second against ~50 calls a second (timer-coarse platforms run both slower): the
+        # replies queue faster than they go out, and the queue only grows.
+        ue, rc = await connected_pair(frame_rate=12.0)
+        stop = asyncio.Event()
+        load = _input_load(rc, stop)
+        await asyncio.sleep(1.5)
+        stop.set()
+        await load
+        assert ue.max_outbox > 18, ue.max_outbox  # more than 1.5 s of frames behind
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_latest_wins_preset_calls_leave_room_for_set_up_against_a_24_fps_engine():
+    async def main():
+        ue, rc = await connected_pair(frame_rate=24.0)
+        ue.events_bound = False  # the receiver is not up yet: inputs go as preset calls meanwhile
+        stop, latest = asyncio.Event(), LatestWins()
+        load = _input_load(rc, stop, latest)
+        got = []
+        stream = PropertyEventStream(rc, "UIEventsJson", got.append, retry=0.25)
+        stream.start()
+        await asyncio.sleep(1.0)
+        ue.events_bound = True
+        await stream.wait_ready(5.0)
+        await ue.post({"button_id": "after_bind"})
+        await until(lambda: got, 3.0)
+        stop.set()
+        await load
+        assert [e["button_id"] for e in got] == ["after_bind"]
+        assert ue.max_outbox < 12, ue.max_outbox
+        assert latest.superseded > 0 and ue.preset_calls
         stream.stop()
         await rc.close()
         await ue.stop()
@@ -448,6 +631,12 @@ def test_thread_facade():
             assert rc.object_call_all(update.owners, update.function, {"DetectedObjectsJSON": "{}"}).result(2) == 1
             assert rc.request("GET", "/fast").body == {"url": "/fast"}
             assert [r.code for r in rc.batch([("GET", "/fast", None), ("GET", "/nope", None)])] == [200, 404]
+            assert rc.preset_call("RCPS", "Update Panel", {"PanelJSON": "{}"}).ok
+            rc.submit_latest("panel", lambda: rc.rc.preset_call("RCPS", "Update Panel", {"PanelJSON": "{}"}))
+            deadline = time.monotonic() + 3
+            while len(fake.ue.preset_calls) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert fake.ue.preset_calls == ["Update Panel", "Update Panel"]
             rc.watch_events("UIEventsJson", got.append, wait=3.0, retry=0.05)
             fake.run(fake.ue.post({"button_id": "x"}))
             deadline = time.monotonic() + 3
