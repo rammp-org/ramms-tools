@@ -182,6 +182,8 @@ class RemoteControlWebSocket:
     ``register_preset`` are registered again on every new connection.
     """
 
+    INCOMPLETE_INDEX_RETRY_S = 2.0  # see index()
+
     def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_WS_PORT, *, timeout: float = 5.0,
                  reconnect_delay: float = 1.0, max_reconnect_delay: float = 10.0):
         self.url = f"ws://{host}:{port}"
@@ -200,7 +202,7 @@ class RemoteControlWebSocket:
         self._request_ids = itertools.count(1)
         self._pending: dict[int, asyncio.Future] = {}
         self._presets: dict[str, bool] = {}  # name -> IgnoreRemoteChanges
-        self._registered: set[str] = set()  # registered on the current connection
+        self._registered: dict[str, bool] = {}  # registered on the current connection -> IgnoreRemoteChanges
         self._index: Optional[tuple[int, asyncio.Future]] = None  # (generation, load) -- see index()
         self._listeners: list[Callback] = []
         self._on_connect: list[Callback] = []
@@ -270,7 +272,7 @@ class RemoteControlWebSocket:
             self._ws = ws
             self.generation += 1
             self.received = 0
-            self._registered = set()
+            self._registered = {}
             logger.info("Remote Control WebSocket connected to %s", self.url)
             try:
                 for name in list(self._presets):
@@ -293,8 +295,9 @@ class RemoteControlWebSocket:
                 # Closed, not just forgotten -- also when this task is cancelled (close() timing out, or the
                 # task start() returned being cancelled).
                 await self._close_quietly(ws)
-            for callback in list(self._on_disconnect):
-                await _invoke(callback, self)
+                # Here too, so that a cancelled task still tells its listeners (a stream's readiness).
+                for callback in list(self._on_disconnect):
+                    _call_now(callback, self)
             if not self._closing:
                 await asyncio.sleep(delay)
 
@@ -370,7 +373,8 @@ class RemoteControlWebSocket:
         return lambda: self._on_connect.remove(callback) if callback in self._on_connect else None
 
     def on_disconnect(self, callback: Callable[["RemoteControlWebSocket"], Any]) -> Callable[[], None]:
-        """Call ``callback(self)`` each time a connection ends. Returns a remover."""
+        """Call ``callback(self)`` each time a connection ends, however it ends (the task cancelled
+        included); a coroutine it returns runs as a task. Returns a remover."""
         self._on_disconnect.append(callback)
         return lambda: self._on_disconnect.remove(callback) if callback in self._on_disconnect else None
 
@@ -467,19 +471,27 @@ class RemoteControlWebSocket:
         """Subscribe to ``name``'s notifications, on this connection and every later one. No reply.
 
         ``ignore_remote_changes``: leave out changes made by Remote Control clients (this one included).
+        UE keeps one setting per client and preset, so when callers ask for different ones the preset is
+        registered for every change (False) -- leaving them out only filters, and a caller that asked for
+        that gets more, not less. A change of the setting is sent to UE at once (unregister, register).
         Returns whether it was sent now (False: not connected; it is sent on connecting).
         """
-        self._presets[name] = ignore_remote_changes
-        if name in self._registered:
+        ignore = self._presets.get(name, True) and ignore_remote_changes
+        self._presets[name] = ignore
+        current = self._registered.get(name)
+        if current == ignore:
             return True
-        sent = await self.send("preset.register", {"PresetName": name, "IgnoreRemoteChanges": ignore_remote_changes})
+        if current is not None:
+            await self.send("preset.unregister", {"PresetName": name})
+            self._registered.pop(name, None)
+        sent = await self.send("preset.register", {"PresetName": name, "IgnoreRemoteChanges": ignore})
         if sent:
-            self._registered.add(name)
+            self._registered[name] = ignore
         return sent
 
     async def unregister_preset(self, name: str) -> bool:
         self._presets.pop(name, None)
-        self._registered.discard(name)
+        self._registered.pop(name, None)
         return await self.send("preset.unregister", {"PresetName": name})
 
     # ── common reads ─────────────────────────────────────────────
@@ -490,7 +502,10 @@ class RemoteControlWebSocket:
         Callers asking at the same time join one read, later ones get the same index, and a new connection
         reads it again -- so owner paths never outlive the UE session they came from. ``refresh=True``
         reads it again now (joining a read already under way), e.g. while an entry is not bound yet. A
-        failed read is not kept: the next call tries again.
+        failed read is not kept: the next call tries again. An incomplete one (a preset UE listed but did
+        not describe, ``index.missing``) is returned, and read again by a call ``INCOMPLETE_INDEX_RETRY_S``
+        or more after it -- so a preset that recovers is found, and one that never does costs a read every
+        few seconds at most, not one per call.
         """
         generation = self.generation
         current = self._index
@@ -499,7 +514,10 @@ class RemoteControlWebSocket:
             if not load.done():
                 return await asyncio.shield(load)
             if not refresh and not load.cancelled() and load.exception() is None:
-                return load.result()
+                index = load.result()
+                fresh = asyncio.get_running_loop().time() - index.loaded_at < self.INCOMPLETE_INDEX_RETRY_S
+                if not index.missing or fresh:
+                    return index
         load = asyncio.get_running_loop().create_task(PresetIndex.load(self, timeout=timeout))
         self._index = (generation, load)
         return await asyncio.shield(load)
@@ -594,6 +612,8 @@ class PresetIndex:
         self.functions = functions
         self.properties = properties
         self.generation = generation
+        self.missing: tuple[str, ...] = ()  # presets UE listed but did not describe when this was read
+        self.loaded_at = 0.0
 
     def current(self, rc: "RemoteControlWebSocket") -> bool:
         """Read on rc's current connection."""
@@ -638,8 +658,11 @@ class PresetIndex:
         """Describe ``presets`` (default: every preset UE has) in one batch: two replies from UE in all."""
         generation = rc.generation
         names = list(presets) if presets is not None else await rc.get_presets(timeout)
-        index = cls.from_descriptions(await rc.describe_presets(names, timeout) if names else {})
+        described = await rc.describe_presets(names, timeout) if names else {}
+        index = cls.from_descriptions(described)
         index.generation = generation
+        index.missing = tuple(name for name in names if name not in described)
+        index.loaded_at = asyncio.get_running_loop().time()
         return index
 
     @staticmethod
@@ -771,8 +794,10 @@ class PropertyEventStream:
 
     A preset entry can be bound to several objects, each with its own event counter: each owner's
     sequence is followed on its own (``feeds``, by object path, from the ``ObjectPath`` of the baseline's
-    values and of each notification), so one owner's events never hide or replay another's. All of them
-    go to ``on_event``. With one owner, ``feed`` is its feed.
+    values and of each notification), so one owner's events never hide or replay another's. An owner
+    first heard from later (bound since) starts from its first notification: its newest event is
+    delivered, older ones in its buffer are taken as history. All of them go to ``on_event``. With one owner,
+    ``feed`` is its feed.
 
     Args:
         rc: The connection (started, or started later).
@@ -803,7 +828,6 @@ class PropertyEventStream:
         self._removers: list[Callable[[], None]] = []
         self._task: Optional[asyncio.Task] = None
         self._task_generation = -1
-        self._unknown_owners: set[str] = set()
 
     @property
     def ready(self) -> bool:
@@ -872,19 +896,27 @@ class PropertyEventStream:
     def _feed_for(self, field: dict) -> Optional[SequencedEventFeed]:
         owner = field.get("ObjectPath") or ""
         feed = self.feeds.get(owner)
-        if feed is None and len(self.feeds) == 1:
-            # One owner, named differently (or not at all) in the notification than in the baseline read.
+        if feed is None and len(self.feeds) == 1 and (not owner or "" in self.feeds):
+            # One owner, and one side does not name it: the same one. A DIFFERENT named owner is not --
+            # sharing a cursor would drop its events or take its counter for a restart.
             feed = next(iter(self.feeds.values()))
-        if feed is None and owner not in self._unknown_owners:
-            self._unknown_owners.add(owner)
-            logger.warning("%s: ignoring notifications from %r, which the baseline did not cover (until the next "
-                           "connection)", self.property_name, owner)
         return feed
 
-    def _take(self, field: dict) -> None:
+    def _take(self, field: dict, received: int) -> None:
         feed = self._feed_for(field)
-        if feed is not None:
-            feed.feed(field.get("PropertyValue"))
+        if feed is None:
+            # An owner the baseline did not cover (bound, or readable, only since). UE sent this because the
+            # value changed, for its newest event, so that one is new; the older ones in its buffer can be
+            # from before it was bound, and are taken as history, as a baseline would.
+            parsed = self.feed.parse(field.get("PropertyValue"))
+            if parsed is None:
+                return
+            owner = field.get("ObjectPath") or ""
+            feed = self.feed.spawn()
+            feed.baseline(parsed[0] - 1)
+            self.feeds[owner] = feed
+            logger.info("%s: also listening on %s, from event %d", self.property_name, owner, parsed[0])
+        feed.feed(field.get("PropertyValue"))
 
     def _on_field(self, preset: str, field: dict) -> None:
         if not self._baselined:
@@ -892,7 +924,7 @@ class PropertyEventStream:
             # came, and sorted out once the baseline is read.
             self._early = (self._early + [(self.rc.received, preset, field)])[-64:]
         elif self._matches(preset, field):
-            self._take(field)
+            self._take(field, self.rc.received)
 
     async def _set_up(self, generation: int) -> None:
         rc = self.rc
@@ -925,7 +957,6 @@ class PropertyEventStream:
                             feed = self.feed if not self.feeds else self.feed.spawn()
                             feed.baseline(latest)
                             self.feeds[owner] = feed
-                        self._unknown_owners = set()
                         self._baselined = True
                         # A notification received before the reply was queued by UE before it read the value:
                         # the baseline already covers it (and a lower number in it is older, not a restart).
@@ -933,7 +964,7 @@ class PropertyEventStream:
                         early, self._early = self._early, []
                         for received, preset, field in early:
                             if received > reply.received and self._matches(preset, field):
-                                self._take(field)
+                                self._take(field, received)
                         self.ready_generation = generation
                         self._ready.set()
                         logger.info("%s: listening for events after %s (%s on preset %s)", self.property_name,

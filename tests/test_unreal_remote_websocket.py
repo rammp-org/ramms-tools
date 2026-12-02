@@ -62,6 +62,7 @@ class FakeUE:
         self.http: list[tuple[str, str]] = []  # (verb, url) of every tunnelled request (not batch sub-requests)
         self.delays: dict[str, float] = {}  # url -> seconds before its reply is queued (out of order)
         self.preset_calls: list[str] = []
+        self.registrations: list[tuple] = []  # ("register", preset, IgnoreRemoteChanges) / ("unregister", preset)
         self.drop_ids: set[int] = set()    # batch sub-request ids to leave unanswered
         self.registered: dict[object, set[str]] = {}
         self.server = None
@@ -156,6 +157,10 @@ class FakeUE:
                     self.calls.append(params)
                 elif name == "preset.register":
                     self.registered[ws].add(params["PresetName"])
+                    self.registrations.append(("register", params["PresetName"], params.get("IgnoreRemoteChanges")))
+                elif name == "preset.unregister":
+                    self.registered[ws].discard(params["PresetName"])
+                    self.registrations.append(("unregister", params["PresetName"]))
         finally:
             self.registered.pop(ws, None)
             self.outboxes.pop(ws, None)
@@ -693,6 +698,91 @@ def test_a_cancelled_connection_task_closes_its_socket(monkeypatch):
         task.cancel()
         await asyncio.sleep(0.05)
         assert sockets[0].closed and not rc.connected
+    asyncio.run(main())
+
+
+def test_a_cancelled_connection_task_still_tells_its_listeners():
+    async def main():
+        ue, rc = await connected_pair()
+        told = []
+        rc.on_disconnect(lambda rc: told.append(rc.generation))
+        stream = PropertyEventStream(rc, "UIEventsJson", retry=0.05)
+        stream.start()
+        await stream.wait_ready(3.0)
+        rc._task.cancel()
+        await asyncio.sleep(0.05)
+        assert told == [1] and not stream.ready and not stream._ready.is_set()
+        with pytest.raises(TimeoutError):
+            await stream.wait_ready(0.1)  # not "ready" while disconnected
+        stream.stop()
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_registering_again_with_another_setting_reaches_ue():
+    async def main():
+        ue, rc = await connected_pair()
+        await rc.register_preset("RCPS", ignore_remote_changes=True)
+        await rc.register_preset("RCPS", ignore_remote_changes=False)  # e.g. a stream, which needs every change
+        await rc.register_preset("RCPS", ignore_remote_changes=True)   # does not take that away again
+        await rc.register_preset("RCPS")
+        await until(lambda: len(ue.registrations) == 3)
+        await asyncio.sleep(0.05)
+        assert ue.registrations == [("register", "RCPS", True), ("unregister", "RCPS"), ("register", "RCPS", False)]
+        await ue.drop_clients()
+        await until(lambda: len(ue.registrations) == 4)
+        assert ue.registrations[-1] == ("register", "RCPS", False)  # the same on the next connection
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_an_incomplete_index_is_read_again_later():
+    async def main():
+        ue, rc = await connected_pair()
+        rc.INCOMPLETE_INDEX_RETRY_S = 0.2
+        route = ue.route
+        ue.route = (lambda verb, url, body: (500, {"errorMessage": "busy"}) if url == "/remote/preset/RCP_Old"
+                    else route(verb, url, body))
+        first = await rc.index()
+        assert first.missing == ("RCP_Old",) and first.function("UpdatePanel") is not None
+        assert await rc.index() is first  # not read again at once ...
+        ue.route = route
+        await asyncio.sleep(0.25)
+        again = await rc.index()          # ... but once the retry interval has passed
+        assert again is not first and again.missing == () and len(again.functions["UpdatePanel"]) == 2
+        assert await rc.index() is again
+        assert ue.http.count(("PUT", "/remote/batch")) == 2
+        await rc.close()
+        await ue.stop()
+    asyncio.run(main())
+
+
+def test_a_named_owner_is_never_matched_to_another_owners_sequence():
+    """Only RECEIVER is readable at set-up; SECOND is bound later, with its own counter already at 7. Its
+    notifications must not use RECEIVER's cursor. It starts from its first notification: the event that
+    notification was sent for is delivered, the older ones in its buffer are history."""
+    async def main():
+        ue, rc = await connected_pair()
+        got = []
+        stream = PropertyEventStream(rc, "UIEventsJson", got.append, retry=0.05)
+        stream.start()
+        await stream.wait_ready(3.0)
+        assert list(stream.feeds) == [RECEIVER]
+        await ue.post({"button_id": "unnamed"}, owner="")  # a notification naming no owner: the one owner's
+        await until(lambda: len(got) == 1)
+        ue.second = {"seq": 7, "events": [{"button_id": f"b{n}", "seq": n} for n in range(1, 8)]}
+        await ue.post({"button_id": "b8"}, owner=SECOND)
+        await ue.post({"button_id": "a2"})
+        await ue.post({"button_id": "b9"}, owner=SECOND)
+        await until(lambda: len(got) == 4)
+        await asyncio.sleep(0.1)
+        assert [(e["button_id"], e["seq"]) for e in got] == [("unnamed", 1), ("b8", 8), ("a2", 2), ("b9", 9)]
+        assert {o: f.cursor for o, f in stream.feeds.items()} == {RECEIVER: 2, SECOND: 9}
+        stream.stop()
+        await rc.close()
+        await ue.stop()
     asyncio.run(main())
 
 
