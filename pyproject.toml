@@ -37,8 +37,9 @@ classifiers = [
 tui = ["textual>=8.0.0"]
 compression = ["Pillow>=10.0.0", "lz4>=4.0.0"]
 exr = ["OpenEXR>=3.0.0", "imath>=0.0.1"]
-all = ["textual>=8.0.0", "Pillow>=10.0.0", "lz4>=4.0.0", "OpenEXR>=3.0.0", "imath>=0.0.1"]
-dev = ["pytest>=8.0"]
+ws = ["websockets>=12.0"]
+all = ["textual>=8.0.0", "Pillow>=10.0.0", "lz4>=4.0.0", "OpenEXR>=3.0.0", "imath>=0.0.1", "websockets>=12.0"]
+dev = ["pytest>=8.0", "websockets>=12.0"]
 
 [project.scripts]
 ramms-pose = "ramms_tools.scripts.control_pose:main"
