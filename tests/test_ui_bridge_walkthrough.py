@@ -183,6 +183,11 @@ def test_every_step_moves_on_from_a_panel_button_except_the_idle_panel(monkeypat
     assert operator.used["A POI tap dims the others"] == f"button:{NEXT_BUTTON}"
     assert operator.used["Wheels drive, then park"] == f"button:{NEXT_BUTTON}"
     assert "walkthrough complete" in out
+    # the resend steps go on from their panel's own buttons, and stop resending when they do
+    assert operator.used["The same panel, sent again and again"].startswith("button:many:")
+    assert operator.used["Long message"].startswith("button:long:")
+    assert out.count("the panel was sent again") == 2
+    assert not [t for t in ubt.threading.enumerate() if t.name == "panel-resender" and t.is_alive()]
 
 
 def test_steps_with_objects_on_screen_move_on_from_a_box_or_poi_tap(monkeypatch, screen, capsys):
@@ -239,6 +244,17 @@ def test_next_is_offered_only_where_the_screen_can_move_a_step_on(monkeypatch, s
     real = screen.update_panel
     monkeypatch.setattr(screen, "update_panel", lambda pan: (pushed.append(pan), real(pan)))
     operator = Operator(screen)
+    if not tty and not no_taps:
+        # Without a terminal the resend steps wait for a tap with no bound: tap their panels.
+        real_poll = screen.poll_events
+        resent = set(ubt._button_ids(ubt.PANEL_SCENARIOS["stress"][0], ubt.PANEL_SCENARIOS["long-message"][0]))
+
+        def poll(since=0):
+            shown = screen.on_screen_buttons() if screen.panel else []
+            if shown and shown[0] in resent and not any(e["seq"] > since for e in screen.events):
+                screen.post({"event_type": "button_press", "button_id": shown[0]})
+            return real_poll(since)
+        monkeypatch.setattr(screen, "poll_events", poll)
     _run(monkeypatch, screen, operator, tty=tty, no_taps=no_taps, timeout=2.0)  # no-tty panel waits run out
     assert getattr(ubt, panel) in pushed
     other = "ENTER_PANEL" if panel == "NEXT_PANEL" else "NEXT_PANEL"
@@ -305,6 +321,10 @@ def test_without_a_terminal_panel_steps_still_take_taps_and_the_rest_read_a_line
     # the panels under test round-trip their buttons; everything else reads stdin as before
     assert "Selection panel" not in inputs and "Button styles" not in inputs
     assert "Idle panel" in inputs and "Progress advances" in inputs and "Arm stowed" in inputs
+    # the resend steps keep their panel's buttons, so they wait for a tap, unbounded, not for a line
+    assert "The same panel, sent again and again" not in inputs and "Long message" not in inputs
+    assert out.count("no tty: waiting until one is tapped") == 2
+    assert out.count("the panel was sent again") == 2
 
 
 # ── _await_step ──────────────────────────────────────────────────────
@@ -401,3 +421,29 @@ def test_captured_or_piped_stdin_cannot_be_polled(monkeypatch):
             return False
     monkeypatch.setattr(ubt.sys, "stdin", Piped())
     assert not ubt._can_poll_stdin() and not ubt._enter_pressed()
+
+
+def test_an_interrupted_resend_step_stops_resending_before_the_idle_panel_goes_up(monkeypatch, screen):
+    # Ctrl-C while a resend step waits: its resender must be stopped (its last push landed) before
+    # the walkthrough puts the idle panel back, or a late resend would cover it.
+    pushed = []
+    real = screen.update_panel
+    monkeypatch.setattr(screen, "update_panel", lambda pan: (pushed.append(pan), real(pan)))
+    monkeypatch.setattr(ubt, "_can_poll_stdin", lambda: True)
+    monkeypatch.setattr(ubt, "print", lambda *a, **k: None, raising=False)
+
+    def await_step(client, taps, since, timeout=None, **kwargs):
+        if taps.by_tap:
+            ubt.time.sleep(0.05)   # let the resender push a few times
+            raise KeyboardInterrupt
+        return "enter"
+    monkeypatch.setattr(ubt, "_await_step", await_step)
+    args = argparse.Namespace(no_taps=False, timeout=1.0, progress_interval=0.0, resend_interval=0.005)
+    with pytest.raises(KeyboardInterrupt):
+        ubt._walkthrough_steps(screen, args)
+    assert not [t for t in ubt.threading.enumerate() if t.name == "panel-resender" and t.is_alive()]
+    idle = ubt.PANEL_SCENARIOS["idle"][0]
+    assert pushed[-1] == idle
+    landed = len(pushed)
+    ubt.time.sleep(0.05)
+    assert len(pushed) == landed   # nothing arrives after the idle panel

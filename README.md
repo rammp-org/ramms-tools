@@ -1111,7 +1111,8 @@ in isolation.
 ```bash
 ramms-ui-bridge-test discover                 # which preset is live, what it exposes, stream IDs
 ramms-ui-bridge-test selftest                 # non-interactive transport checks, exits non-zero on failure
-ramms-ui-bridge-test panel --scenario error   # idle|selection|progress|paused|error|stress|empty
+ramms-ui-bridge-test panel --scenario error   # idle|selection|progress|paused|error|stress|long-message|empty
+ramms-ui-bridge-test panel --scenario stress --repeat 20 --interval 0.5   # the same panel again: nothing may flicker
 ramms-ui-bridge-test objects --select cup_1   # tappable boxes, with one highlighted
 ramms-ui-bridge-test camera open              # OpenCameraFeed / CloseCameraFeed
 ramms-ui-bridge-test stream --seconds 10 --overlay   # synthetic scene colour + depth + overlay
@@ -1124,6 +1125,20 @@ ramms-ui-bridge-test joints --check           # stow, activate, drive, park -- a
 ramms-ui-bridge-test joints --set link_1=40   # set joints by name; every other joint held
 ramms-ui-bridge-test walkthrough              # guided pass over every surface
 ```
+
+Producers send the same panel again all the time (the orchestrator when it takes the
+UI back, an engine on every progress tick), and that must not disturb the operator:
+a hovered or held button must stay so, no text may redraw, and a scrolled message
+must stay where it is. Two things send a panel again and again -- every other time
+with its keys in another order, the same panel as different JSON -- for you to
+hover, hold and scroll while they do:
+
+- the walkthrough's "The same panel, sent again and again" and "Long message"
+  steps, until the step ends, `walkthrough --resend-interval` apart (default 0.5 s);
+- `panel --repeat N`: N more times, `panel --interval` apart (default 1 s). It also
+  goes with `--pct` (the one progress panel again, as an engine sends it on every
+  tick); `--advance`, `--phases` and `--scales` send different panels on purpose, so
+  it is refused with them, as is a negative N.
 
 Three things it guards, all of which fail silently against a real editor:
 
