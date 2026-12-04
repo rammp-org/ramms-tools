@@ -64,6 +64,66 @@ def test_panel_repeat_sends_it_again(monkeypatch, capsys):
     assert "sent it again 3 times" in capsys.readouterr().out
 
 
+class SlowRecorder(Recorder):
+    """A push that takes a while, as an HTTP call to a busy editor does."""
+
+    def __init__(self, delay):
+        super().__init__()
+        self.delay, self.in_flight = delay, threading.Event()
+
+    def update_panel(self, pan):
+        self.in_flight.set()
+        time.sleep(self.delay)
+        super().update_panel(pan)
+        self.in_flight.clear()
+
+
+def test_stop_returns_only_once_the_push_in_flight_has_landed(capsys):
+    # A bounded join returned while a slow push was still under way, which then landed after the
+    # next step's panel and overwrote it.
+    client = SlowRecorder(0.4)
+    resender = ubt.PanelResender(client, ubt.PANEL_SCENARIOS["stress"][0], 0.0)
+    assert _wait(client.in_flight.is_set)
+    resender.stop()
+    landed = len(client.sent)
+    assert not client.in_flight.is_set() and landed >= 1
+    time.sleep(0.5)
+    assert len(client.sent) == landed   # nothing arrives after stop() returned
+
+
+def test_panel_repeat_with_pct_sends_that_progress_panel_again(monkeypatch, capsys):
+    client = Recorder()
+    monkeypatch.setattr(ubt.time, "sleep", lambda s: None)
+    args = argparse.Namespace(scenario="progress", advance=False, phases=False, pct=0.5, scales=False,
+                              interval=0.5, wait=False, timeout=1.0, repeat=4)
+    assert ubt.cmd_panel(client, args) == 0
+    pan = ubt.progress_panel(0.5)
+    assert len(client.sent) == 5 and all(json.loads(t) == pan for t in client.sent)
+    assert "sent it again 4 times" in capsys.readouterr().out
+
+
+def test_panel_repeat_is_refused_with_the_runs_of_several_panels(monkeypatch, capsys):
+    client = Recorder()
+    monkeypatch.setattr(ubt.time, "sleep", lambda s: None)
+    for run in ({"advance": True}, {"phases": True}, {"scales": True}):
+        flags = {"advance": False, "phases": False, "scales": False, **run}
+        args = argparse.Namespace(scenario="progress", pct=None, interval=0.5, wait=False, timeout=1.0, repeat=3,
+                                  **flags)
+        assert ubt.cmd_panel(client, args) == 2
+    assert client.sent == []
+    assert "--repeat sends one panel again" in capsys.readouterr().err
+
+
+def test_panel_scales_alone_runs_the_scale_pairs(monkeypatch):
+    client = Recorder()
+    monkeypatch.setattr(ubt.time, "sleep", lambda s: None)
+    args = argparse.Namespace(scenario="progress", advance=False, phases=False, pct=None, scales=True,
+                              interval=0.5, wait=False, timeout=1.0, repeat=0)
+    assert ubt.cmd_panel(client, args) == 0
+    sent = [json.loads(t)["progress"]["pct"] for t in client.sent]
+    assert sent == [pct for pair in ubt.PROGRESS_SCALE_PAIRS for pct in pair]
+
+
 def test_the_long_message_scenario_does_not_fit_without_scrolling():
     pan, _ = ubt.PANEL_SCENARIOS["long-message"]
     assert len(pan["message"]) > 2000 and [b["button_id"] for b in pan["buttons"]] == ["long:ok", "long:cancel"]

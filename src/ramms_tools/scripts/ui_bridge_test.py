@@ -1465,13 +1465,30 @@ def cmd_discover(client, args):
     return 0
 
 
+def _send_again(client, pan, repeat, interval):
+    """The same panel again `repeat` times, every other time with its keys in another order, as producers resend."""
+    reordered = dict(reversed(list(pan.items())))
+    for i in range(repeat):
+        time.sleep(interval)
+        client.update_panel(reordered if i % 2 == 0 else pan)
+    print(f"  sent it again {repeat} times, {interval:g} s apart: nothing may have flickered,\n"
+          "          a hovered or held button stayed so, and a scrolled message stayed where it was")
+
+
 def cmd_panel(client, args):
-    if args.advance or args.phases or args.pct is not None:
+    repeat = getattr(args, "repeat", 0)
+    # --scales alone counts as a progress run too: it used to fall through to the scenario's own panel.
+    if args.advance or args.phases or args.scales or args.pct is not None:
         if args.scenario not in ("progress", "paused"):
             print("--pct, --advance and --phases only apply to the progress panels", file=sys.stderr)
             return 2
         if sum(bool(x) for x in (args.advance, args.phases, args.scales)) > 1:
             print("--advance, --phases and --scales are separate runs; pick one", file=sys.stderr)
+            return 2
+        if repeat and (args.advance or args.phases or args.scales):
+            # Those runs send different panels on purpose; "again" means one panel, so only --pct.
+            print("--repeat sends one panel again: it goes with --pct, not --advance, --phases or --scales",
+                  file=sys.stderr)
             return 2
 
         if args.scales:
@@ -1500,6 +1517,9 @@ def cmd_panel(client, args):
             if i + 1 < len(pushes):
                 time.sleep(args.interval)
         print(f"  expect: {what}")
+        if repeat:
+            # --pct: the one progress panel again, as an engine sends it on every tick.
+            _send_again(client, pushes[-1][0], repeat, args.interval)
         return 0
 
     pan, expectation = PANEL_SCENARIOS[args.scenario]
@@ -1509,14 +1529,8 @@ def cmd_panel(client, args):
     client.update_panel(pan)
     print(f"pushed panel scenario {args.scenario!r}")
     print(f"  expect: {expectation}")
-    if getattr(args, "repeat", 0):
-        # The same panel again, every other time with its keys in another order, as producers resend.
-        reordered = dict(reversed(list(pan.items())))
-        for i in range(args.repeat):
-            time.sleep(args.interval)
-            client.update_panel(reordered if i % 2 == 0 else pan)
-        print(f"  sent it again {args.repeat} times, {args.interval:g} s apart: nothing may have flickered,\n"
-              "          a hovered or held button stayed so, and a scrolled message stayed where it was")
+    if repeat:
+        _send_again(client, pan, repeat, args.interval)
     print(f"  button_ids: {ids or '(none)'}")
     if args.wait and ids:
         return _await_button(client, ids, args.timeout, since=since)
@@ -3070,8 +3084,14 @@ class PanelResender:
             self.pushes += 1
 
     def stop(self):
+        """Stop, and return only once no push is in flight.
+
+        Setting the event does not cancel an update_panel already under way, so a bounded join could
+        return before it lands -- and the stale panel then overwrite the next step's. The worker ends
+        as soon as that push does, which BridgeClient's HTTP timeout bounds.
+        """
         self._stop.set()
-        self._thread.join(timeout=5.0)
+        self._thread.join()
         print(f"  the panel was sent again {self.pushes} times"
               + (f"; stopped on an error: {self.error}" if self.error else ""))
 

@@ -1090,6 +1090,9 @@ must stay where it is. The walkthrough's "The same panel, sent again and again" 
 "Long message" steps, and `panel --repeat`, send a panel again and again -- every
 other time with its keys in another order, the same panel as different JSON -- for
 you to hover, hold and scroll while they do (`--resend-interval`, default 0.5 s).
+`--repeat` also goes with `--pct` (the one progress panel again, as an engine sends
+it on every tick); `--advance`, `--phases` and `--scales` send different panels on
+purpose, so it is refused with them.
 
 Three things it guards, all of which fail silently against a real editor:
 
