@@ -18,6 +18,7 @@ Usage:
     ramms-ui-bridge-test styles --scenario style-fallback   # unknown / differently-cased styles
     ramms-ui-bridge-test pois --tap               # POIs, and a tap dimming the others
     ramms-ui-bridge-test markers                  # world markers derived from 2D + depth (editor PIE)
+    ramms-ui-bridge-test depthsheet --seconds 0   # synthetic room as the scene depth camera (Ramms.DepthSheet 1)
     ramms-ui-bridge-test joints                   # robot display: joints, monitor, status bar
     ramms-ui-bridge-test joints --check           # stow/activate/drive/park, all read back
     ramms-ui-bridge-test joints --set link_1=40   # by name; every other joint held
@@ -2946,6 +2947,158 @@ def cmd_selftest(client, args):
     return 1 if failures else 0
 
 
+# ── depth sheet: a synthetic room for ARammsDepthSheet ───────────────
+#
+# ARammsDepthSheet (RammsUI) turns the scene camera's depth stream into a live triangle sheet. This
+# streams a depth camera whose answer is known: a room (floor, three walls, a ceiling) with a box on
+# the floor that slides from side to side, ray cast per pixel through the camera's own intrinsics and
+# pose. The sheet should show the floor, the walls and the box, with a gap -- not a curtain -- between
+# the box's edges and the wall behind it, and the box moving at the stream's rate.
+#
+# It streams AS the scene camera (the stream ids in the plugin's settings), since that is what a sheet
+# reads unless told otherwise; it takes over the scene view while it runs. Turn the sheet on in the
+# game with the console command `Ramms.DepthSheet 1` (or a button calling SetDepthSheetsEnabled).
+
+DEPTHSHEET_CAMERA = {
+    "size": (320, 240),
+    "intrinsics": {"fx": 250.0, "fy": 250.0, "cx": 160.0, "cy": 120.0},
+    # Unreal world, cm and degrees: 1.2 m up, looking down the room and a little at the floor.
+    "transform": {"x": 0.0, "y": 0.0, "z": 120.0, "pitch": -15.0, "yaw": 0.0, "roll": 0.0},
+}
+DEPTHSHEET_ROOM = {"back": 450.0, "half_width": 250.0, "ceiling": 260.0}  # cm, Unreal world
+DEPTHSHEET_BOX = {"x": (200.0, 260.0), "half_width": 30.0, "z": (0.0, 70.0), "swing": 90.0, "period": 6.0}
+
+
+def depthsheet_frame(t, camera=DEPTHSHEET_CAMERA, noise_mm=0.0, rng=None):
+    """(bgra bytes, uint16 mm depth bytes, box centre y) for time t. Depth is along the optical axis."""
+    import numpy as np
+    w, h = camera["size"]
+    k, tf = camera["intrinsics"], camera["transform"]
+    u = np.arange(w, dtype=np.float64) + 0.5
+    v = np.arange(h, dtype=np.float64) + 0.5
+    uu, vv = np.meshgrid(u, v)
+    # Camera-local ray with a unit step along the view axis, so the hit's t IS the optical-axis depth.
+    local = (np.ones_like(uu), (uu - k["cx"]) / k["fx"], -(vv - k["cy"]) / k["fy"])
+    ax = [ue_rotate(tf["pitch"], tf["yaw"], tf["roll"], e) for e in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+    d = [local[0] * ax[0][i] + local[1] * ax[1][i] + local[2] * ax[2][i] for i in range(3)]
+    o = (tf["x"], tf["y"], tf["z"])
+
+    inf = np.full_like(uu, np.inf)
+    best, surface = inf.copy(), np.zeros(uu.shape, np.uint8)
+
+    def take(t_hit, sid):
+        nonlocal best
+        hit = (t_hit > 0) & (t_hit < best)
+        best = np.where(hit, t_hit, best)
+        surface[hit] = sid
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        room = DEPTHSHEET_ROOM
+        take(np.where(d[2] < 0, (0.0 - o[2]) / d[2], inf), 1)                       # floor
+        take(np.where(d[2] > 0, (room["ceiling"] - o[2]) / d[2], inf), 2)           # ceiling
+        take(np.where(d[0] > 0, (room["back"] - o[0]) / d[0], inf), 3)              # back wall
+        take(np.where(d[1] > 0, (room["half_width"] - o[1]) / d[1], inf), 4)        # right wall
+        take(np.where(d[1] < 0, (-room["half_width"] - o[1]) / d[1], inf), 4)       # left wall
+        box = DEPTHSHEET_BOX
+        by = box["swing"] * math.sin(2 * math.pi * t / box["period"])
+        lo = (box["x"][0], by - box["half_width"], box["z"][0])
+        hi = (box["x"][1], by + box["half_width"], box["z"][1])
+        t0 = np.full_like(uu, -np.inf)
+        t1 = inf.copy()
+        for i in range(3):
+            a, b = (lo[i] - o[i]) / d[i], (hi[i] - o[i]) / d[i]
+            t0 = np.maximum(t0, np.minimum(a, b))
+            t1 = np.minimum(t1, np.maximum(a, b))
+        take(np.where((t0 <= t1) & (t0 > 0), t0, inf), 5)                          # the box
+
+    depth_mm = np.where(np.isfinite(best), best * 10.0, 0.0)
+    if noise_mm > 0:
+        rng = rng or np.random.default_rng()
+        depth_mm = depth_mm + rng.normal(0.0, noise_mm, depth_mm.shape) * (depth_mm > 0)
+    depth = np.clip(depth_mm, 0, 65535).astype(np.uint16)
+
+    palette = np.array([[0, 0, 0], [90, 90, 90], [60, 60, 60], [150, 120, 100], [120, 140, 150], [40, 140, 240]],
+                       np.uint8)  # BGR per surface; the box is orange
+    colour = np.zeros((h, w, 4), np.uint8)
+    colour[..., :3] = palette[surface]
+    checker = ((np.floor(uu / 16) + np.floor(vv / 16)) % 2 == 0) & (surface == 1)
+    colour[checker, :3] += 30
+    colour[..., 3] = 255
+    return colour.tobytes(), depth.tobytes(), by
+
+
+def cmd_depthsheet(client, args):
+    try:
+        import numpy as np  # noqa: F401  (depthsheet_frame needs it)
+
+        from ramms_tools.streaming import StreamSender
+    except ImportError as exc:
+        print(f"the depthsheet command needs numpy and the streaming module: {exc}")
+        return 2
+
+    def setting(name, default):
+        try:
+            return client.get_setting(name) or default
+        except BridgeError:
+            return default
+
+    colour_id = setting("SceneColorStreamID", "camera/scene/color")
+    data = setting("SceneDataStreams", []) or []
+    depth_id = next((s.get("StreamID") for s in data if s.get("Kind") == "Depth"), "camera/scene/depth")
+    group = colour_id.rsplit("/", 1)[0] if "/" in colour_id else colour_id
+
+    camera = dict(DEPTHSHEET_CAMERA, size=(args.width, args.height),
+                  intrinsics={"fx": args.width * 0.78, "fy": args.width * 0.78,
+                              "cx": args.width / 2.0, "cy": args.height / 2.0})
+    w, h = camera["size"]
+    meta = {"intrinsics": dict(camera["intrinsics"]), "transform": dict(camera["transform"])}
+    k, tf = camera["intrinsics"], camera["transform"]
+    box = DEPTHSHEET_BOX
+    print(f"depth sheet test camera on {colour_id!r} + {depth_id!r} (group {group!r}), {w}x{h} at {args.rate:g} fps")
+    print(f"  intrinsics fx={k['fx']:g} fy={k['fy']:g} cx={k['cx']:g} cy={k['cy']:g}; pose at "
+          f"({tf['x']:g}, {tf['y']:g}, {tf['z']:g}) cm, pitch {tf['pitch']:g}")
+    print(f"  room: floor z=0, back wall x={DEPTHSHEET_ROOM['back']:g}, side walls y=+-{DEPTHSHEET_ROOM['half_width']:g}, "
+          f"ceiling z={DEPTHSHEET_ROOM['ceiling']:g} (cm, Unreal world)")
+    print(f"  box: x {box['x'][0]:g}..{box['x'][1]:g}, z {box['z'][0]:g}..{box['z'][1]:g}, "
+          f"{2 * box['half_width']:g} wide, sliding y +-{box['swing']:g} every {box['period']:g} s"
+          + (f"; depth noise {args.noise:g} mm" if args.noise else ""))
+    print("  in the game: `Ramms.DepthSheet 1` in the console (or a button calling SetDepthSheetsEnabled)")
+
+    sender = StreamSender(host=args.host, port=args.stream_port, queue_size=0)
+    try:
+        sender.connect()
+    except OSError as exc:
+        print(f"cannot connect to RMSS on {args.host}:{args.stream_port}: {exc}")
+        return 1
+
+    rng = np.random.default_rng(1)
+    start = time.monotonic()
+    frames = 0
+    try:
+        while args.seconds <= 0 or time.monotonic() - start < args.seconds:
+            t = time.monotonic() - start
+            colour, depth, by = depthsheet_frame(0.0 if args.still else t, camera, args.noise, rng)
+            sender.send_image(0, colour, w, h, fmt="bgra8", metadata=meta, group=group, role="color",
+                              stream_id=colour_id)
+            sender.send_depth_uint16(1, depth, w, h, metadata=meta, group=group, role="depth", stream_id=depth_id)
+            frames += 1
+            if frames % max(1, int(args.rate)) == 0:
+                print(f"\r  {t:5.1f} s, {frames} frames, box at y={by:+6.1f} cm ", end="", flush=True)
+            time.sleep(max(0.0, start + frames / args.rate - time.monotonic()))
+    except KeyboardInterrupt:
+        pass
+    except OSError as exc:
+        print(f"\nstreaming stopped: {exc}")
+        return 1
+    finally:
+        try:
+            sender.disconnect()
+        except OSError:
+            pass
+    print(f"\n  sent {frames} frames")
+    return 0
+
+
 def cmd_walkthrough(client, args):
     """Guided pass: push each surface, pause, and confirm taps round-trip.
 
@@ -3597,6 +3750,15 @@ def main():
                    help="stream the test camera AS the scene camera (its stream ids), so objects tagged "
                    "source \"scene\" -- as the bridge tags them -- are checked too; takes over the scene view")
 
+    p = sub.add_parser("depthsheet", help="stream a synthetic room (depth + intrinsics + pose) as the scene camera, "
+                       "for the depth sheet (Ramms.DepthSheet 1 in the game)")
+    p.add_argument("--seconds", type=float, default=60.0, help="how long to stream; 0 streams until Ctrl-C")
+    p.add_argument("--rate", type=_positive_float, default=10.0, help="frames per second (default 10)")
+    p.add_argument("--width", type=int, default=320)
+    p.add_argument("--height", type=int, default=240)
+    p.add_argument("--noise", type=float, default=0.0, help="gaussian depth noise, mm (default none)")
+    p.add_argument("--still", action="store_true", help="hold the box still (one frame, resent)")
+
     p = sub.add_parser("joints", help="drive the robot display's arm and wheels; check the indicators")
     act = p.add_mutually_exclusive_group()
     act.add_argument("--check", action="store_true",
@@ -3628,6 +3790,7 @@ def main():
         "objects": cmd_objects, "worldstate": cmd_worldstate, "camera": cmd_camera,
         "stream": cmd_stream, "events": cmd_events, "joints": cmd_joints,
         "styles": cmd_styles, "pois": cmd_pois, "markers": cmd_markers,
+        "depthsheet": cmd_depthsheet,
         "walkthrough": cmd_walkthrough,
     }
     try:

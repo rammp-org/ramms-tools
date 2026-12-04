@@ -940,8 +940,8 @@ pip install 'ramms-tools[exr]'   # OpenEXR + Imath
 Plays a ROS 2 bag recorded on the robot into a running RammpUI (PIE, `-game` or
 packaged) through the interfaces the robot itself uses: RMSS for the cameras,
 Remote Control for detected objects and the robot display's joints. No ROS
-install is needed: the rosbag2 sqlite files are read directly and the messages
-decoded by `ramms_tools.rosbag`.
+install is needed: the rosbag2 files (sqlite3 `.db3` or MCAP `.mcap`) are read
+directly and the messages decoded by `ramms_tools.rosbag`.
 
 ```bash
 ramms-bag info BAG                          # topics, cameras, objects, and what a replay will and will not show
@@ -951,10 +951,15 @@ ramms-bag play BAG --overlay segmentation   # the overlay slot: wrist (default) 
 ramms-bag play BAG --positions derived      # no 3D from the tracker: RammsUI derives markers from depth
 ramms-bag play BAG --verify                 # afterwards, check the 3D markers landed where the bag says
 ramms-bag play BAG --dry-run                # send nothing; count what would be sent
+ramms-bag play BAG --camera-mounts cameras.yaml   # poses for cameras the bag's TF lacks (the fisheyes)
+ramms-bag play BAG --cameras fisheye_front_left,fisheye_front_right --camera-fps 30
+ramms-bag info BAG --camera-mounts calibration.json   # each camera's lens, conversion and pose
 ```
 
-BAG is a rosbag2 directory (`metadata.yaml` plus `.db3` files). A zipped bag
-has to be extracted first; `ramms-bag` prints the `unzip` command.
+BAG is a rosbag2 directory (`metadata.yaml` plus `.db3` or `.mcap` files), or
+one such file. A zipped bag has to be extracted first; `ramms-bag` prints the
+`unzip` command. MCAP chunks compressed with zstd or lz4, and mounts given as
+YAML, need `pip install 'ramms-tools[bag]'`.
 
 #### Running a bag through RammpUI, step by step
 
@@ -965,7 +970,8 @@ has to be extracted first; `ramms-bag` prints the `unzip` command.
    Its README has a short version of these steps, under
    [Replaying robot recordings](https://github.com/rammp-org/rammp-ui#replaying-robot-recordings).
 2. **This package.** `pip install -e .` from this repository (NumPy is the only
-   requirement; `--overlay segmenter` also needs Pillow).
+   requirement; `--overlay segmenter` and compressed cameras also need Pillow,
+   and compressed MCAP chunks and mounts YAML need `pip install -e '.[bag]'`).
 3. **The bag.** Copy the recording to the machine and extract it if it is a zip,
    so that `BAG` is the directory holding `metadata.yaml`. Then check what it has:
    ```bash
@@ -1022,6 +1028,8 @@ When something is missing:
 | `--start ... / --end ... select no part of this ... bag` | The window is outside the bag; `ramms-bag info` gives its length |
 | `the --start/--end window holds none of the played topics' messages` | The window is too short to hold a frame (frames are 66 ms apart at 15 Hz) |
 | `colour encoding ... is not sent` | Only bgr8, rgb8, bgra8, rgba8 and mono8 colour go out; that camera's depth and the objects still do |
+| `no pose for ..._optical_frame in base_link` | The camera's mount is not in the bag's TF: give it with `--camera-mounts`. Without a pose RammsUI does not project the camera |
+| `compressed images need OpenCV or Pillow` | `pip install 'ramms-tools[bag]'` (Pillow), or OpenCV for faster decoding and conversion |
 
 **What goes where:**
 
@@ -1031,6 +1039,7 @@ When something is missing:
 | `/scene_camera/depth/image_rect_raw` (16UC1 mm) | RMSS ch 1 `camera/scene/depth`, the same |
 | `/perception/object_detections` (the tracker) | `UpdateDetectedObjects`: normalized 2D boxes, and 3D markers from each object's camera-frame pose, size and orientation, with `time_since_detection_s` |
 | `/joint_states` | `SetAllJointTargets` on the robot display, by joint name (`arm_joint_N` to `link_{N-1}` in degrees; the gripper's knuckle to its fingers) |
+| every other camera: an image topic (Image or CompressedImage) with a `<camera>/camera_info`, e.g. `/fisheye_front_left/image_raw/compressed` | RMSS ch 10, 11, ... (in name order) `camera/<name>/color`, with intrinsics and the camera's pose, which RammsUI projects (planar and ellipsoid projection; a colour stream with a pose gets a projector). A fisheye or distorted camera is converted to a pinhole image first (see *Other cameras* below). `--cameras` picks them, `--camera-fps` paces them (15 by default) |
 | overlay slot (`--overlay`) | `wrist`: the wrist camera with its moving pose (ch 2 `engine/overlay`, ch 4 `engine/overlay/depth`). `segmentation`: the scene frame with the segmenter's masks, one value per class (ch 3 `engine/overlay/segmentation`), and the segmenter's own boxes on the overlay (2D only, ids `seg:...`); the overlay's depth channel is emptied first, so an earlier wrist replay's depth cannot place those boxes in 3D. `segmenter`: the segmenter's own rendering (needs Pillow) |
 
 - **Camera poses** are the camera body frame in `base_link`, sent `relative`,
@@ -1049,6 +1058,40 @@ When something is missing:
   `--positions derived`, within 1 cm of where RammsUI must derive it from the
   last depth frame sent (the distance to the tracker's own 3D centre is printed
   as well). Joint targets are read back too.
+- **Other cameras: lens models and conversion.** RammsUI projects a camera's
+  image through a pinhole model (`fx, fy, cx, cy`): a ray `theta` off the
+  optical axis lands `f tan(theta)` from the principal point. A fisheye
+  (`equidistant`, OpenCV's fisheye model) puts it at `f theta_d` instead, with
+  `theta_d = theta (1 + k1 theta^2 + ... + k4 theta^8)`. The two part quickly:
+  45 degrees off axis is 1.0 f against 0.79 f, and the edge of a 150-degree
+  lens (76 degrees) 4.0 f against 1.3 f. Sent with its K alone, a fisheye would
+  land in the wrong directions everywhere but the middle. So with
+  `--convert auto` (the default) every camera whose CameraInfo has a fisheye
+  model or any nonzero distortion is resampled into a true pinhole image in the
+  same optical frame, and sent with that pinhole's K:
+  - **A fisheye** becomes the widest centred pinhole view the lens fills
+    completely, so there are no black edges to project. It is at most
+    `--convert-max-fov` degrees across (140 by default; a pinhole stretches
+    towards 180) and at most 1600 px wide. The 2026-12-03 rig's 1280x800
+    lenses give 1600x618 at f 291, 140 x 93 degrees.
+  - **A lens with ordinary distortion** (`plumb_bob`, `rational_polynomial`)
+    keeps its size and K, as `cv2.undistort` does.
+  - **Resampling** uses OpenCV's bilinear `remap` when OpenCV is installed (2 to
+    3 ms a frame), and NumPy's nearest neighbour otherwise.
+  - **`--convert none`** sends the images as recorded. Their metadata
+    `intrinsics` then also carry `distortion_model` and `d` (the CameraInfo's),
+    for a receiver that understands the model. `ramms-bag info` prints each
+    camera's lens and what it will be sent as.
+- **`--camera-mounts`** adds camera poses that are not in the bag's TF. The
+  fisheye mounts are solved after recording, so that bag has only
+  `fisheye_X -> fisheye_X_optical_frame`. It takes either form:
+  - a rammp-calibration mounts YAML: a `transforms` list of names, each with
+    `parent`, `child`, `xyz` and `quat_xyzw` (or `rpy`), wherever it is nested
+    (`mounts: ros__parameters: ...`);
+  - a fisheye calibration's `calibration.json`: `cameras.<name>.base_from_optical`,
+    the `<name>_optical_frame` in `base_link`.
+
+  A mount replaces the bag's own edge for the same frame.
 - **`--loop`** repeats the window; each pass lasts the whole window (at least
   50 ms), however early its last message.
 - **The Nov 19 2026 main bag's 3D is frozen.** It has no `odom->base_link` in

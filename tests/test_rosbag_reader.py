@@ -245,14 +245,14 @@ def test_paths_that_are_not_bags(tmp_path):
     with pytest.raises(BagError, match="no such bag"):
         open_bag(tmp_path / "missing")
     (tmp_path / "empty").mkdir()
-    with pytest.raises(BagError, match="no .db3 files"):
+    with pytest.raises(BagError, match="no .db3 or .mcap files"):
         open_bag(tmp_path / "empty")
     (tmp_path / "mcap").mkdir()
     (tmp_path / "mcap" / "x_0.mcap").write_bytes(b"")
-    with pytest.raises(BagError, match="x_0.mcap"):
+    with pytest.raises(BagError, match="x_0.mcap is not an MCAP file"):
         open_bag(tmp_path / "mcap")
     (tmp_path / "notes.txt").write_text("hi")
-    with pytest.raises(BagError, match="neither a bag directory nor a .db3 file"):
+    with pytest.raises(BagError, match="neither a bag directory nor a .db3 or .mcap file"):
         open_bag(tmp_path / "notes.txt")
     (tmp_path / "junk.db3").write_bytes(b"not a database at all, just some bytes" * 100)
     with pytest.raises(BagError, match="cannot read"):

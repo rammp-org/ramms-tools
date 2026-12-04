@@ -10,8 +10,13 @@ Usage:
     ramms-bag play BAG --positions derived     # no 3D from the tracker: RammsUI derives markers from depth
     ramms-bag play BAG --verify                # afterwards, check where the 3D markers landed (PIE or -game)
     ramms-bag play BAG --dry-run               # no network: what would be sent
+    ramms-bag play BAG --camera-mounts cameras.yaml   # poses for cameras the bag's TF lacks (fisheyes)
+    ramms-bag play BAG --cameras fisheye_front_left,fisheye_front_right --camera-fps 30
+    ramms-bag info BAG --camera-mounts calibration.json
 
-BAG is a rosbag2 directory (sqlite3 .db3 files). A zipped bag has to be extracted first.
+BAG is a rosbag2 directory (sqlite3 .db3 or MCAP .mcap files), or one such file. A zipped bag has to be
+extracted first. Compressed MCAP chunks need zstandard / lz4, and mounts YAML PyYAML
+(pip install 'ramms-tools[bag]').
 
 What it sends:
 - RMSS: the scene camera's colour and depth, each with its intrinsics and the camera's pose from the
@@ -20,6 +25,9 @@ What it sends:
   own rendering (--overlay).
 - Remote Control: every tracked object, as 2D boxes and 3D markers with their staleness, and the robot
   display's joints.
+- RMSS: every other camera in the bag (an image topic with a camera_info; Image or CompressedImage), as
+  camera/<name>/color with its intrinsics and pose, for RammsUI to project. A fisheye or distorted camera is
+  converted to a pinhole image first (--convert auto), since RammsUI projects through a pinhole model.
 
 On exit (the end, Ctrl-C or an error) the UI is put back: detections cleared, the overlay window closed,
 the joints restored.
@@ -57,7 +65,7 @@ def cmd_info(args):
     from ramms_tools.bagplay.player import (BagSession, JOINTS, RAW, SCENE_COLOR, SCENE_INFO, TRACKED, WRIST_COLOR,
                                             WRIST_INFO, BASE_FRAME, intrinsics_of)
     from ramms_tools.ros_ue import camera_extrinsic
-    s = BagSession(args.bag)
+    s = BagSession(args.bag, camera_mounts=args.camera_mounts)
     print(f"{args.bag}: {s.reader.duration_s:.1f} s, {len(s.reader.paths)} file(s)")
     for name, t in sorted(s.topics.items()):
         rate = t.count / max((t.last_ns - t.first_ns) / 1e9, 1e-9) if t.count > 1 else 0.0
@@ -76,6 +84,26 @@ def cmd_info(args):
             pose_text = f"none ({exc})"
         print(f"{label} camera: {first['width']}x{first['height']} {first['encoding']}, fx {k['fx']:.2f} fy {k['fy']:.2f} "
               f"cx {k['cx']:.2f} cy {k['cy']:.2f}; pose in {BASE_FRAME} (UE cm/deg, relative): {pose_text}")
+    if s.mounts:
+        print(f"camera mounts from {args.camera_mounts}: "
+              f"{', '.join(t['child_frame_id'] for t in s.mounts['transforms'])}")
+    from ramms_tools.bagplay.cameras import PinholeConversion, wants_conversion
+    for cam in s.cameras:
+        model = s.camera_models[cam.name]
+        first = s.reader.decode(next(s.reader.messages(topics=[cam.image_topic])), keep_data=False)
+        try:
+            pose = camera_extrinsic(s.tf, BASE_FRAME, first["header"]["frame_id"], first["header"]["stamp_ns"])
+            pose_text = ", ".join(f"{key} {pose[key] + 0.0:.2f}" for key in ("x", "y", "z", "roll", "pitch", "yaw"))
+        except LookupError:
+            pose_text = "none (not projected; --camera-mounts adds one)"
+        lens = model.model or "pinhole"
+        if model.d and model.is_distorted:
+            lens += " d " + " ".join(f"{v:g}" for v in model.d)
+        sent = (PinholeConversion(model, args.convert_max_fov).describe()
+                if wants_conversion(model, args.convert) else "sent as recorded")
+        print(f"camera {cam.name} -> {cam.stream_id}: {cam.image_topic}, {model.width}x{model.height} {lens}, "
+              f"fx {model.fx:.2f} fy {model.fy:.2f} cx {model.cx:.2f} cy {model.cy:.2f}; {sent}; "
+              f"pose in {BASE_FRAME}: {pose_text}")
     if s.has(TRACKED):
         print(f"tracked objects: {len(s.tracked_ids)} ids: {', '.join(s.tracked_ids)}")
     if s.has(RAW):
@@ -94,8 +122,10 @@ def cmd_play(args):
     from ramms_tools.bagplay.sinks import LiveSinks, RecordingSinks
     options = PlayOptions(rate=args.rate, start_s=args.start, end_s=args.end, loop=args.loop, overlay=args.overlay,
                           positions=args.positions, objects=not args.no_objects, joints=not args.no_joints,
-                          joints_hz=args.joints_hz, gripper_closed_rad=args.gripper_closed_rad)
-    session = BagSession(args.bag)
+                          joints_hz=args.joints_hz, gripper_closed_rad=args.gripper_closed_rad,
+                          cameras=args.cameras, convert=args.convert, convert_max_fov=args.convert_max_fov,
+                          camera_fps=args.camera_fps)
+    session = BagSession(args.bag, camera_mounts=args.camera_mounts)
     if args.dry_run:
         sinks = RecordingSinks()
         stats = Player(session, sinks, PlayOptions(**{**options.__dict__, "rate": 0.0, "loop": False}),
@@ -192,6 +222,25 @@ def _summary(stats, sinks):
     print(f"sent: {sent}; late frames dropped: {stats.late_dropped}; passes: {stats.passes}")
 
 
+def _camera_args(p, play):
+    from ramms_tools.bagplay.cameras import CONVERT_MODES
+    p.add_argument("--camera-mounts", default=None, metavar="FILE",
+                   help="camera poses the bag's TF lacks: a mounts YAML (rammp-calibration format: transforms with "
+                        "parent, child, xyz, quat_xyzw or rpy; needs PyYAML) or a calibration.json "
+                        "(cameras.<name>.base_from_optical)")
+    p.add_argument("--convert", choices=CONVERT_MODES, default="auto",
+                   help="resample the other cameras into pinhole images before sending: auto (a fisheye, or any "
+                        "distortion), none (as recorded, with the lens model and d in the metadata)")
+    p.add_argument("--convert-max-fov", type=float, default=140.0, metavar="DEG",
+                   help="widest a fisheye's pinhole view goes, degrees across (a pinhole stretches towards 180)")
+    if play:
+        p.add_argument("--cameras", default="all",
+                       help="which of the other cameras to send: all, none, or names separated by commas "
+                            "(see ramms-bag info)")
+        p.add_argument("--camera-fps", type=float, default=15.0,
+                       help="frames per second per other camera (0 = every frame)")
+
+
 def main(argv=None):
     from ramms_tools.bagplay.player import OVERLAY_MODES
     parser = argparse.ArgumentParser(prog="ramms-bag", description=__doc__,
@@ -199,8 +248,10 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("info", help="what the bag holds, and what a replay of it will and will not show")
     p.add_argument("bag")
+    _camera_args(p, play=False)
     p = sub.add_parser("play", help="replay the bag into a running RammpUI")
     p.add_argument("bag")
+    _camera_args(p, play=True)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--rmss-port", type=int, default=30030)
     p.add_argument("--rc-port", type=int, default=30010, help="Remote Control HTTP port")

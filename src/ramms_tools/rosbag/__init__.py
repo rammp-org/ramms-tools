@@ -1,7 +1,8 @@
 """Read recorded RAMMP ROS 2 bags without a ROS install.
 
-``open_bag`` reads a rosbag2 sqlite3 bag (Humble, storage schema v3; one
-``.db3`` or a split directory of them) in timestamp order, and ``decode``
+``open_bag`` reads a rosbag2 bag -- sqlite3 (Humble, storage schema v3; one
+``.db3`` or a split directory of them) or MCAP (``.mcap``, the default since
+Iron) -- in timestamp order, and ``decode``
 turns each message's CDR bytes into a plain dict for the nine message types
 the RAMMP perception bags record. ``encode`` is its inverse, used to build
 test bags. Standard library only.
@@ -16,6 +17,7 @@ test bags. Standard library only.
 """
 
 from ramms_tools.rosbag.cdr import SUPPORTED_TYPES, BagDecodeError, BagError, decode, encode
+from ramms_tools.rosbag.mcap import McapReader
 from ramms_tools.rosbag.reader import BagReader, RawMessage, TopicInfo, open_bag
 
 __all__ = [
@@ -24,6 +26,7 @@ __all__ = [
     "TopicInfo",
     "RawMessage",
     "BagReader",
+    "McapReader",
     "open_bag",
     "decode",
     "encode",

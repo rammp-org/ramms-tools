@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import struct
 
-__all__ = ["write_bag", "sample_messages", "without_payloads", "RAMMP_TOPICS"]
+__all__ = ["write_bag", "write_mcap", "sample_messages", "without_payloads", "RAMMP_TOPICS"]
 
 # Verbatim from nov_19_perception_bag_0.db3's sqlite_master.
 _SCHEMA = """
@@ -265,3 +266,99 @@ def without_payloads(type_name: str, msg: dict) -> dict:
             for m in msg["markers"]
         ]}
     return msg
+
+
+# ── MCAP ─────────────────────────────────────────────────────────────
+
+_MCAP_MAGIC = b"\x89MCAP0\r\n"
+
+
+def _rec(op: int, body: bytes) -> bytes:
+    return struct.pack("<BQ", op, len(body)) + body
+
+
+def _s(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return struct.pack("<I", len(raw)) + raw
+
+
+def write_mcap(path, topics: dict[str, str], messages: list[tuple[str, int, bytes]], chunk_size: int = 3,
+               compression: str = "", summary: bool = True, loose: int = 0, encoding: str = "cdr",
+               compression_label: str | None = None, statistics: bool = True,
+               chunk_indexes: bool = True) -> str:
+    """Write an MCAP file the way rosbag2's MCAP storage lays it out, and return its path.
+
+    *messages* are ``(topic, log_time_ns, cdr_bytes)`` and go into chunks of *chunk_size* in the order
+    given (so chunks may overlap in time, as a recorder's can). The first *loose* messages go before
+    the first chunk as plain Message records. With *summary* the file ends with the summary rosbag2
+    writes (schemas, channels, chunk indexes, statistics) and each chunk is followed by its message
+    indexes; without it the file stops after the data, like a recording that was cut short.
+    *compression* is ``""`` or ``"zstd"`` (needs zstandard); *compression_label* writes another name
+    into the chunks while storing them plain, for testing a reader's refusals. *statistics* and
+    *chunk_indexes* False leave those optional records out of the summary.
+    """
+    path = os.fspath(path)
+    schema_ids = {typ: i + 1 for i, typ in enumerate(sorted(set(topics.values())))}
+    channel_ids = {topic: i + 1 for i, topic in enumerate(topics)}
+    schemas = b"".join(_rec(0x03, struct.pack("<H", sid) + _s(typ) + _s("ros2msg") + struct.pack("<I", 0))
+                       for typ, sid in schema_ids.items())
+    channels = b"".join(_rec(0x04, struct.pack("<HH", cid, schema_ids[topics[t]]) + _s(t) + _s(encoding)
+                             + struct.pack("<I", 0)) for t, cid in channel_ids.items())
+    out = bytearray(_MCAP_MAGIC)
+    out += _rec(0x01, _s("ros2") + _s("ramms-tools tests"))
+    out += schemas + channels
+    seq = 0
+
+    def message(topic, ts, data):
+        nonlocal seq
+        seq += 1
+        return _rec(0x05, struct.pack("<HIQQ", channel_ids[topic], seq, ts, ts) + bytes(data))
+
+    for topic, ts, data in messages[:loose]:
+        out += message(topic, ts, data)
+    rest = messages[loose:]
+    indexes = []
+    for start in range(0, len(rest), chunk_size):
+        part = rest[start:start + chunk_size]
+        records, offsets = bytearray(), {}
+        for topic, ts, data in part:
+            offsets.setdefault(channel_ids[topic], []).append((ts, len(records)))
+            records += message(topic, ts, data)
+        raw = bytes(records)
+        stored = raw
+        if compression == "zstd":
+            import zstandard
+            stored = zstandard.ZstdCompressor().compress(raw)
+        times = [ts for _, ts, _ in part]
+        label = compression if compression_label is None else compression_label
+        body = (struct.pack("<QQQI", min(times), max(times), len(raw), 0) + _s(label)
+                + struct.pack("<Q", len(stored)) + stored)
+        chunk_at = len(out)
+        out += _rec(0x06, body)
+        index_at = {}
+        for cid, entries in offsets.items():
+            index_at[cid] = len(out)
+            out += _rec(0x07, struct.pack("<HI", cid, 16 * len(entries))
+                        + b"".join(struct.pack("<QQ", t, o) for t, o in entries))
+        indexes.append((min(times), max(times), chunk_at, len(out) - chunk_at, index_at, label,
+                        len(stored), len(raw)))
+    if not summary:
+        with open(path, "wb") as fh:
+            fh.write(out)
+        return path
+    out += _rec(0x0F, struct.pack("<I", 0))
+    summary_at = len(out)
+    out += schemas + channels
+    for lo, hi, at, length, index_at, comp, csize, usize in (indexes if chunk_indexes else []):
+        entries = b"".join(struct.pack("<HQ", cid, off) for cid, off in index_at.items())
+        out += _rec(0x08, struct.pack("<QQQQ", lo, hi, at, length) + struct.pack("<I", len(entries)) + entries
+                    + struct.pack("<Q", 0) + _s(comp) + struct.pack("<QQ", csize, usize))
+    every = [ts for _, ts, _ in messages] or [0]
+    if statistics:
+        out += _rec(0x0B, struct.pack("<QHIIIIQQ", len(messages), len(schema_ids), len(channel_ids), 0, 0, len(indexes),
+                                      min(every), max(every)) + struct.pack("<I", 0))
+    out += _rec(0x02, struct.pack("<QQI", summary_at, 0, 0))
+    out += _MCAP_MAGIC
+    with open(path, "wb") as fh:
+        fh.write(out)
+    return path
