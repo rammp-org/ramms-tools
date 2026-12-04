@@ -2979,6 +2979,12 @@ DEPTHSHEET_CAMERA = {
 }
 DEPTHSHEET_ROOM = {"back": 450.0, "half_width": 250.0, "ceiling": 260.0}  # cm, Unreal world
 DEPTHSHEET_BOX = {"x": (200.0, 260.0), "half_width": 30.0, "z": (0.0, 70.0), "swing": 90.0, "period": 6.0}
+# A second box, standing still and turned to the camera: two of its faces are seen, not one, so the fit has
+# to find its angle rather than take the front for a face. Centre on the floor, size and yaw in Unreal's
+# world (cm, degrees; yaw turns X towards Y).
+DEPTHSHEET_TURNED_BOX = {"centre": (360.0, -140.0, 50.0), "size": (50.0, 40.0, 100.0), "yaw": 35.0}
+# A ball resting on the floor, to the right: how the sheet copes with a round object.
+DEPTHSHEET_BALL = {"centre": (330.0, 150.0, 30.0), "radius": 30.0}
 
 
 def depthsheet_frame(t, camera=DEPTHSHEET_CAMERA, noise_mm=0.0, rng=None):
@@ -3023,14 +3029,38 @@ def depthsheet_frame(t, camera=DEPTHSHEET_CAMERA, noise_mm=0.0, rng=None):
             t1 = np.minimum(t1, np.maximum(a, b))
         take(np.where((t0 <= t1) & (t0 > 0), t0, inf), 5)                          # the box
 
+        # The turned box: the ray in the box's own frame, then the same slab test.
+        tb = DEPTHSHEET_TURNED_BOX
+        cy, sy = math.cos(math.radians(tb["yaw"])), math.sin(math.radians(tb["yaw"]))
+        rel = [o[i] - tb["centre"][i] for i in range(3)]
+        lo_o = (cy * rel[0] + sy * rel[1], -sy * rel[0] + cy * rel[1], rel[2])
+        lo_d = (cy * d[0] + sy * d[1], -sy * d[0] + cy * d[1], d[2])
+        t0 = np.full_like(uu, -np.inf)
+        t1 = inf.copy()
+        for i in range(3):
+            half = tb["size"][i] / 2.0
+            a, b = (-half - lo_o[i]) / lo_d[i], (half - lo_o[i]) / lo_d[i]
+            t0 = np.maximum(t0, np.minimum(a, b))
+            t1 = np.minimum(t1, np.maximum(a, b))
+        take(np.where((t0 <= t1) & (t0 > 0), t0, inf), 6)                          # the turned box
+
+        # The ball: |o + t d - c|^2 = r^2, nearest root.
+        ball = DEPTHSHEET_BALL
+        oc = [o[i] - ball["centre"][i] for i in range(3)]
+        qa = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+        qb = 2.0 * (oc[0] * d[0] + oc[1] * d[1] + oc[2] * d[2])
+        qc = oc[0] ** 2 + oc[1] ** 2 + oc[2] ** 2 - ball["radius"] ** 2
+        disc = qb * qb - 4.0 * qa * qc
+        take(np.where(disc >= 0, (-qb - np.sqrt(np.maximum(disc, 0.0))) / (2.0 * qa), inf), 7)  # the ball
+
     depth_mm = np.where(np.isfinite(best), best * 10.0, 0.0)
     if noise_mm > 0:
         rng = rng or np.random.default_rng()
         depth_mm = depth_mm + rng.normal(0.0, noise_mm, depth_mm.shape) * (depth_mm > 0)
     depth = np.clip(depth_mm, 0, 65535).astype(np.uint16)
 
-    palette = np.array([[0, 0, 0], [90, 90, 90], [60, 60, 60], [150, 120, 100], [120, 140, 150], [40, 140, 240]],
-                       np.uint8)  # BGR per surface; the box is orange
+    palette = np.array([[0, 0, 0], [90, 90, 90], [60, 60, 60], [150, 120, 100], [120, 140, 150], [40, 140, 240],
+                        [200, 90, 60], [60, 180, 80]], np.uint8)  # BGR per surface; the box is orange, the turned box blue, the ball green
     colour = np.zeros((h, w, 4), np.uint8)
     colour[..., :3] = palette[surface]
     checker = ((np.floor(uu / 16) + np.floor(vv / 16)) % 2 == 0) & (surface == 1)
@@ -3074,6 +3104,11 @@ def cmd_depthsheet(client, args):
     print(f"  box: x {box['x'][0]:g}..{box['x'][1]:g}, z {box['z'][0]:g}..{box['z'][1]:g}, "
           f"{2 * box['half_width']:g} wide, sliding y +-{box['swing']:g} every {box['period']:g} s"
           + (f"; depth noise {args.noise:g} mm" if args.noise else ""))
+    tb = DEPTHSHEET_TURNED_BOX
+    print(f"  turned box: centre ({tb['centre'][0]:g}, {tb['centre'][1]:g}, {tb['centre'][2]:g}), "
+          f"{tb['size'][0]:g} x {tb['size'][1]:g} x {tb['size'][2]:g}, yaw {tb['yaw']:g} (two faces in view)")
+    ball = DEPTHSHEET_BALL
+    print(f"  ball: centre ({ball['centre'][0]:g}, {ball['centre'][1]:g}, {ball['centre'][2]:g}), radius {ball['radius']:g}")
     print("  in the game: `Ramms.DepthSheet 1` in the console (or a button calling SetDepthSheetsEnabled)")
 
     sender = StreamSender(host=args.host, port=args.stream_port, queue_size=0)
