@@ -3239,10 +3239,11 @@ class PanelResender:
         while not self._stop.wait(self.interval):
             try:
                 self.client.update_panel(reordered if self.pushes % 2 == 0 else self.pan)
-            except (BridgeError, OSError) as exc:
-                # A read that times out escapes BridgeClient as TimeoutError (an OSError), not
-                # BridgeError; either way the resends end, and stop() reports why.
-                self.error = str(exc) or type(exc).__name__
+            except Exception as exc:  # noqa: BLE001 -- the thread's one job is to report why it stopped
+                # Not only BridgeError: a read that times out escapes BridgeClient as TimeoutError,
+                # and a truncated response as http.client.IncompleteRead. Whatever ends the resends,
+                # stop() reports it rather than a clean run.
+                self.error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, BridgeError) else str(exc)
                 return
             self.pushes += 1
 

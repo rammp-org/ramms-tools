@@ -7,9 +7,12 @@ the same panel, as different JSON text every other time, and stops when the step
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import threading
 import time
+
+import pytest
 
 import ramms_tools.scripts.ui_bridge_test as ubt
 
@@ -91,19 +94,28 @@ def test_stop_returns_only_once_the_push_in_flight_has_landed(capsys):
     assert len(client.sent) == landed   # nothing arrives after stop() returned
 
 
-class TimingOut:
+class Failing:
+    def __init__(self, exc):
+        self.exc = exc
+
     def update_panel(self, pan):
-        raise TimeoutError("timed out")
+        raise self.exc
 
 
-def test_a_timed_out_push_ends_the_resends_and_is_reported(capsys):
-    # A read timeout escapes BridgeClient as TimeoutError, not BridgeError: it used to end the
-    # worker with no error recorded, so the step reported a clean run.
-    resender = ubt.PanelResender(TimingOut(), ubt.PANEL_SCENARIOS["stress"][0], 0.0)
+@pytest.mark.parametrize("exc, reported", [
+    (TimeoutError("timed out"), "TimeoutError: timed out"),
+    (http.client.IncompleteRead(b"{"), "IncompleteRead: IncompleteRead(1 bytes read)"),
+    (ubt.BridgeError("PUT /remote/object/call failed"), "PUT /remote/object/call failed"),
+])
+def test_a_failed_push_ends_the_resends_and_is_reported(capsys, exc, reported):
+    # A read timeout (TimeoutError) or a truncated response (IncompleteRead) escapes BridgeClient
+    # as itself, not as BridgeError: it used to end the worker with no error recorded, so the
+    # step reported a clean run.
+    resender = ubt.PanelResender(Failing(exc), ubt.PANEL_SCENARIOS["stress"][0], 0.0)
     assert _wait(lambda: resender.error is not None)
     resender.stop()
-    assert resender.error == "timed out" and resender.pushes == 0
-    assert "stopped on an error: timed out" in capsys.readouterr().out
+    assert resender.error == reported and resender.pushes == 0
+    assert f"stopped on an error: {reported}" in capsys.readouterr().out
 
 
 def test_panel_repeat_with_pct_sends_that_progress_panel_again(monkeypatch, capsys):
