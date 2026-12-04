@@ -1,7 +1,7 @@
 """Replay a recorded RAMMP ROS 2 bag into RammpUI through the interfaces the robot uses.
 
 RMSS (camera colour, depth and segmentation, with intrinsics and the camera's pose from the
-bag's TF) and Remote Control (detected objects, 2D and 3D; the robot display's joints). See
+bag's TF; every other camera, converted to a pinhole when its lens needs it) and Remote Control (detected objects, 2D and 3D; the robot display's joints). See
 `ramms-bag --help` and the README's "Replaying a bag" section.
 """
 

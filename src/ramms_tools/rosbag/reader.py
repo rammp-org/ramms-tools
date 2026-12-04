@@ -1,5 +1,8 @@
 """Read-only access to rosbag2 sqlite3 bags (Humble, storage schema v3).
 
+(MCAP bags -- ``.mcap``, rosbag2's default storage since Iron -- are read by
+:mod:`ramms_tools.rosbag.mcap`; :func:`open_bag` opens either.)
+
 No ROS install is needed -- the robot's bags are read on development machines
 that have none -- so this talks to the ``.db3`` files with the standard
 library's ``sqlite3``. A rosbag2 sqlite3 file holds four tables:
@@ -65,19 +68,22 @@ class RawMessage:
 
 # ── opening ─────────────────────────────────────────────────────────
 
-_SPLIT_INDEX = re.compile(r"_(\d+)\.db3$")
+_SPLIT_INDEX = re.compile(r"_(\d+)\.(?:db3|mcap)$")
 _COMPRESSION_MODE = re.compile(r"^\s*compression_mode:\s*(.*?)\s*$", re.MULTILINE)
 _COMPRESSION_FORMAT = re.compile(r"^\s*compression_format:\s*(.*?)\s*$", re.MULTILINE)
 
 
-def open_bag(path) -> BagReader:
-    """Open a bag directory (all its ``*.db3`` files) or a single ``.db3`` file.
+def open_bag(path):
+    """Open a bag directory (all its ``*.db3`` or ``*.mcap`` files) or a single ``.db3`` / ``.mcap`` file.
 
-    Raises :class:`BagError` for a path that does not exist or holds no
-    ``.db3`` file, for a ``.zip`` (sqlite cannot read a file inside an
-    archive; the message gives the ``unzip`` command), for a bag whose
-    ``metadata.yaml`` declares compression, and for a file that is not a
-    rosbag2 sqlite3 database.
+    Returns a :class:`BagReader` for sqlite3 storage and a
+    :class:`ramms_tools.rosbag.mcap.McapReader` for MCAP; both read the same way.
+
+    Raises :class:`BagError` for a path that does not exist or holds no bag
+    file, for a ``.zip`` (a bag inside an archive cannot be read in place; the
+    message gives the ``unzip`` command), for a bag whose ``metadata.yaml``
+    declares compression (MCAP's own compressed chunks are fine), and for a
+    file that is not a rosbag2 sqlite3 database or MCAP file.
     """
     path = os.path.abspath(os.fspath(path))
     if path.lower().endswith(".zip"):
@@ -88,14 +94,21 @@ def open_bag(path) -> BagReader:
         _refuse_compressed(os.path.join(path, "metadata.yaml"))
         files = _db3_files(path)
         if not files:
-            others = sorted(n for n in os.listdir(path) if n.endswith((".mcap", ".zstd")))
-            hint = f" (found {', '.join(others)}: only uncompressed sqlite3 bags are read)" if others else ""
-            raise BagError(f"no .db3 files in {path}{hint}")
+            mcaps = _bag_files(path, ".mcap")
+            if mcaps:
+                from ramms_tools.rosbag.mcap import McapReader
+                return McapReader(mcaps)
+            others = sorted(n for n in os.listdir(path) if n.endswith(".zstd"))
+            hint = f" (found {', '.join(others)}: only uncompressed bags are read)" if others else ""
+            raise BagError(f"no .db3 or .mcap files in {path}{hint}")
     elif os.path.isfile(path):
-        if not path.endswith(".db3"):
-            raise BagError(f"{path} is neither a bag directory nor a .db3 file")
+        if not path.endswith((".db3", ".mcap")):
+            raise BagError(f"{path} is neither a bag directory nor a .db3 or .mcap file")
         # A single file of a compressed bag is just as unreadable, so check its folder's metadata too.
         _refuse_compressed(os.path.join(os.path.dirname(path), "metadata.yaml"))
+        if path.endswith(".mcap"):
+            from ramms_tools.rosbag.mcap import McapReader
+            return McapReader([path])
         files = [path]
     else:
         raise BagError(f"no such bag: {path}")
@@ -107,11 +120,16 @@ def _db3_files(directory: str) -> list[str]:
 
     A plain name sort would put ``_10`` before ``_2``. Files without an index sort first.
     """
+    return _bag_files(directory, ".db3")
+
+
+def _bag_files(directory: str, ext: str) -> list[str]:
+    """The directory's files ending in *ext*, in split order (see :func:`_db3_files`)."""
     def key(name: str):
         m = _SPLIT_INDEX.search(name)
         return (1, int(m.group(1)), name) if m else (0, 0, name)
 
-    names = [n for n in os.listdir(directory) if n.endswith(".db3")]
+    names = [n for n in os.listdir(directory) if n.endswith(ext)]
     return [os.path.join(directory, n) for n in sorted(names, key=key)]
 
 
@@ -149,8 +167,9 @@ def _refuse_compressed(metadata_path: str) -> None:
 def _zip_message(zip_path: str) -> str:
     """Why a zip is refused, and the exact command that makes it readable.
 
-    sqlite opens files, not archive members, and the RAMMP bags are Deflate
-    zips (no way to read them in place), so they have to be extracted. The
+    Neither sqlite nor the MCAP reader opens archive members, and the RAMMP
+    bags are Deflate zips (no way to read them in place), so they have to be
+    extracted. The
     zip's member list (its central directory, cheap to read) tells where the
     bag lands: a zip with one top-level folder extracts next to itself.
     """
@@ -167,11 +186,11 @@ def _zip_message(zip_path: str) -> str:
     else:
         target = bag_dir = os.path.join(parent, stem)
     lines = [
-        f"{zip_path} is a zip archive; sqlite cannot read a bag inside one. Extract it first:",
+        f"{zip_path} is a zip archive; a bag inside one cannot be read in place. Extract it first:",
         f"  unzip -d {shlex.quote(target)} {shlex.quote(zip_path)}",
         f"then open {bag_dir}",
     ]
-    if os.path.isdir(bag_dir) and _db3_files(bag_dir):
+    if os.path.isdir(bag_dir) and (_db3_files(bag_dir) or _bag_files(bag_dir, ".mcap")):
         lines.append(f"(an extracted copy is already there: open {bag_dir})")
     return "\n".join(lines)
 
