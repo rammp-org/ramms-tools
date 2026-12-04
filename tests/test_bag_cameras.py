@@ -286,6 +286,19 @@ def test_unconverted_fisheyes_carry_their_model_and_no_pose_warns(fisheye_bag):
     assert any("sent unconverted" in w for w in stats.warnings)
 
 
+def test_looping_keeps_sending_the_paced_cameras(fisheye_bag):
+    # The pacing remembers each camera's last frame on the bag's clock; a new pass starts that clock
+    # over, so a pass that kept it would send nothing after the first.
+    bag, mounts = fisheye_bag
+    s = BagSession(bag, camera_mounts=mounts, log=lambda *_: None)
+    sinks = RecordingSinks()
+    player = Player(s, sinks, PlayOptions(rate=0.0, cameras="plain", camera_fps=15), log=lambda *_: None)
+    topics = player.topics()
+    for _ in range(3):
+        player._pass(topics, s.start_ns, s.end_ns + 1)
+    assert len(sinks.frames) == 15
+
+
 def test_camera_selection_and_rate(fisheye_bag):
     bag, mounts = fisheye_bag
     with pytest.raises(ValueError, match="holds none of the played topics"):

@@ -284,7 +284,8 @@ def _s(text: str) -> bytes:
 
 def write_mcap(path, topics: dict[str, str], messages: list[tuple[str, int, bytes]], chunk_size: int = 3,
                compression: str = "", summary: bool = True, loose: int = 0, encoding: str = "cdr",
-               compression_label: str | None = None) -> str:
+               compression_label: str | None = None, statistics: bool = True,
+               chunk_indexes: bool = True) -> str:
     """Write an MCAP file the way rosbag2's MCAP storage lays it out, and return its path.
 
     *messages* are ``(topic, log_time_ns, cdr_bytes)`` and go into chunks of *chunk_size* in the order
@@ -293,7 +294,8 @@ def write_mcap(path, topics: dict[str, str], messages: list[tuple[str, int, byte
     writes (schemas, channels, chunk indexes, statistics) and each chunk is followed by its message
     indexes; without it the file stops after the data, like a recording that was cut short.
     *compression* is ``""`` or ``"zstd"`` (needs zstandard); *compression_label* writes another name
-    into the chunks while storing them plain, for testing a reader's refusals.
+    into the chunks while storing them plain, for testing a reader's refusals. *statistics* and
+    *chunk_indexes* False leave those optional records out of the summary.
     """
     path = os.fspath(path)
     schema_ids = {typ: i + 1 for i, typ in enumerate(sorted(set(topics.values())))}
@@ -347,13 +349,14 @@ def write_mcap(path, topics: dict[str, str], messages: list[tuple[str, int, byte
     out += _rec(0x0F, struct.pack("<I", 0))
     summary_at = len(out)
     out += schemas + channels
-    for lo, hi, at, length, index_at, comp, csize, usize in indexes:
+    for lo, hi, at, length, index_at, comp, csize, usize in (indexes if chunk_indexes else []):
         entries = b"".join(struct.pack("<HQ", cid, off) for cid, off in index_at.items())
         out += _rec(0x08, struct.pack("<QQQQ", lo, hi, at, length) + struct.pack("<I", len(entries)) + entries
                     + struct.pack("<Q", 0) + _s(comp) + struct.pack("<QQ", csize, usize))
     every = [ts for _, ts, _ in messages] or [0]
-    out += _rec(0x0B, struct.pack("<QHIIIIQQ", len(messages), len(schema_ids), len(channel_ids), 0, 0, len(indexes),
-                                  min(every), max(every)) + struct.pack("<I", 0))
+    if statistics:
+        out += _rec(0x0B, struct.pack("<QHIIIIQQ", len(messages), len(schema_ids), len(channel_ids), 0, 0, len(indexes),
+                                      min(every), max(every)) + struct.pack("<I", 0))
     out += _rec(0x02, struct.pack("<QQI", summary_at, 0, 0))
     out += _MCAP_MAGIC
     with open(path, "wb") as fh:

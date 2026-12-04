@@ -78,6 +78,17 @@ def test_split_bag_directory_merges_files(tmp_path):
         assert bag.topics["/odom"].count == 7
 
 
+@pytest.mark.parametrize("statistics,chunk_indexes", [(False, True), (False, False), (True, False)])
+def test_a_summary_that_cannot_vouch_for_the_data_is_not_trusted(tmp_path, statistics, chunk_indexes):
+    # Statistics and chunk indexes are optional: without them (or with indexes the statistics do
+    # not add up to) the summary would make a full file look empty, so the file is scanned.
+    m = msgs()
+    path = write_mcap(tmp_path / "s.mcap", TOPICS, m, statistics=statistics, chunk_indexes=chunk_indexes)
+    with open_bag(path) as bag:
+        assert [r.timestamp_ns for r in bag.messages()] == [ts for _, ts, _ in m]
+        assert bag.topics["/odom"].count == 4
+
+
 def test_zstd_chunks(tmp_path):
     pytest.importorskip("zstandard")
     m = msgs()

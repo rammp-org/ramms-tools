@@ -357,6 +357,7 @@ class Player:
         rate = self.options.rate
         b0, w0 = start, self.clock()
         self._last_joints_ns = None   # each pass starts the joint throttle again (--loop)
+        self._camera_last_ns = {}     # and the other cameras' pacing: the bag's clock starts over
         played = 0
         for raw in self.session.reader.messages(topics=topics, start_ns=start, end_ns=end):
             played += 1

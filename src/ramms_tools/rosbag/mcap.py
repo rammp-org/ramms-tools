@@ -16,10 +16,12 @@ read here (MCAP spec v0):
 - In the summary at the end: **ChunkIndex** (where each chunk is, its time range and which
   channels it holds), **MessageIndex** (``log_time, offset`` per channel per chunk) and
   **Statistics** -- so opening a bag reads the summary and the message indexes, not the data.
+  All three are optional: the summary is trusted only when its Statistics' message count is
+  what the indexes add up to; otherwise the file is scanned.
 
 Strings are ``u32 length + UTF-8``; maps are ``u32 byte length + entries``. Compressed chunks need
 ``zstandard`` or ``lz4`` (``pip install 'ramms-tools[bag]'``); stored ones need nothing. A file
-without a summary (a recording that was cut short) is still read, by scanning it once.
+without a usable summary (a recording that was cut short) is still read, by scanning it once.
 """
 
 from __future__ import annotations
@@ -200,7 +202,11 @@ class _McapFile:
                 chunk_indexes.append(_ChunkRef(start, end, offset, length_, set(index_offsets), index_offsets))
             elif op == OP_STATISTICS:
                 stated_count = _Cursor(body).u64()
-        if not chunk_indexes and not self.channels:
+        if stated_count is None:
+            # The summary's indexes and statistics are optional; without the statistics nothing says
+            # the indexes cover every message (a file may have none at all and still hold messages):
+            # scan the data instead. rosbag2 always writes them.
+            self.schemas, self.channels = {}, {}
             return False
         self.chunks = sorted(chunk_indexes, key=lambda ch: (ch.start_ns, ch.offset))
         # Per-topic counts and time ranges from the message indexes: 16 bytes a message, no message data.
@@ -215,9 +221,10 @@ class _McapFile:
                 while c.pos < end:
                     t = c.u64(); c.u64()
                     self._count(cid, t)
-        if stated_count is not None and stated_count != sum(n for n, _, _ in self.counts.values()):
-            # Messages outside chunks (allowed, though rosbag2 never writes them) are in no index: read
-            # the data section once instead, which finds everything.
+        if stated_count != sum(n for n, _, _ in self.counts.values()):
+            # Messages outside chunks (allowed, though rosbag2 never writes them), or chunks the
+            # summary does not index, are in no index: read the data section once instead, which
+            # finds everything.
             self.schemas, self.channels, self.chunks, self.counts = {}, {}, [], {}
             return False
         return True
