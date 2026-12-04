@@ -183,6 +183,14 @@ def _positive_float(text):
     return value
 
 
+def _non_negative_int(text):
+    """argparse type: --repeat -1 would send nothing again and still report it as sent."""
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
 class BridgeError(RuntimeError):
     pass
 
@@ -3688,7 +3696,7 @@ def main():
                    help="push each pct as a 0.0-1.0 fraction then as 0-100; the bar must not move")
     p.add_argument("--interval", type=_positive_float, default=1.0,
                    help="seconds between --advance updates, and between --repeat sends")
-    p.add_argument("--repeat", type=int, default=0,
+    p.add_argument("--repeat", type=_non_negative_int, default=0,
                    help="send the panel again this many times, --interval apart (a resent panel must not flicker)")
     p.add_argument("--wait", action="store_true", help="wait for a button press")
     p.add_argument("--timeout", type=float, default=60.0)

@@ -124,6 +124,13 @@ def test_panel_scales_alone_runs_the_scale_pairs(monkeypatch):
     assert sent == [pct for pair in ubt.PROGRESS_SCALE_PAIRS for pct in pair]
 
 
+def test_a_negative_repeat_is_refused_before_anything_is_sent():
+    import pytest
+    with pytest.raises(argparse.ArgumentTypeError, match="0 or more"):
+        ubt._non_negative_int("-1")
+    assert ubt._non_negative_int("0") == 0 and ubt._non_negative_int("3") == 3
+
+
 def test_the_long_message_scenario_does_not_fit_without_scrolling():
     pan, _ = ubt.PANEL_SCENARIOS["long-message"]
     assert len(pan["message"]) > 2000 and [b["button_id"] for b in pan["buttons"]] == ["long:ok", "long:cancel"]

@@ -1129,13 +1129,16 @@ ramms-ui-bridge-test walkthrough              # guided pass over every surface
 Producers send the same panel again all the time (the orchestrator when it takes the
 UI back, an engine on every progress tick), and that must not disturb the operator:
 a hovered or held button must stay so, no text may redraw, and a scrolled message
-must stay where it is. The walkthrough's "The same panel, sent again and again" and
-"Long message" steps, and `panel --repeat`, send a panel again and again -- every
-other time with its keys in another order, the same panel as different JSON -- for
-you to hover, hold and scroll while they do (`--resend-interval`, default 0.5 s).
-`--repeat` also goes with `--pct` (the one progress panel again, as an engine sends
-it on every tick); `--advance`, `--phases` and `--scales` send different panels on
-purpose, so it is refused with them.
+must stay where it is. Two things send a panel again and again -- every other time
+with its keys in another order, the same panel as different JSON -- for you to
+hover, hold and scroll while they do:
+
+- the walkthrough's "The same panel, sent again and again" and "Long message"
+  steps, until the step ends, `walkthrough --resend-interval` apart (default 0.5 s);
+- `panel --repeat N`: N more times, `panel --interval` apart (default 1 s). It also
+  goes with `--pct` (the one progress panel again, as an engine sends it on every
+  tick); `--advance`, `--phases` and `--scales` send different panels on purpose, so
+  it is refused with them, as is a negative N.
 
 Three things it guards, all of which fail silently against a real editor:
 
