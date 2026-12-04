@@ -421,3 +421,29 @@ def test_captured_or_piped_stdin_cannot_be_polled(monkeypatch):
             return False
     monkeypatch.setattr(ubt.sys, "stdin", Piped())
     assert not ubt._can_poll_stdin() and not ubt._enter_pressed()
+
+
+def test_an_interrupted_resend_step_stops_resending_before_the_idle_panel_goes_up(monkeypatch, screen):
+    # Ctrl-C while a resend step waits: its resender must be stopped (its last push landed) before
+    # the walkthrough puts the idle panel back, or a late resend would cover it.
+    pushed = []
+    real = screen.update_panel
+    monkeypatch.setattr(screen, "update_panel", lambda pan: (pushed.append(pan), real(pan)))
+    monkeypatch.setattr(ubt, "_can_poll_stdin", lambda: True)
+    monkeypatch.setattr(ubt, "print", lambda *a, **k: None, raising=False)
+
+    def await_step(client, taps, since, timeout=None, **kwargs):
+        if taps.by_tap:
+            ubt.time.sleep(0.05)   # let the resender push a few times
+            raise KeyboardInterrupt
+        return "enter"
+    monkeypatch.setattr(ubt, "_await_step", await_step)
+    args = argparse.Namespace(no_taps=False, timeout=1.0, progress_interval=0.0, resend_interval=0.005)
+    with pytest.raises(KeyboardInterrupt):
+        ubt._walkthrough_steps(screen, args)
+    assert not [t for t in ubt.threading.enumerate() if t.name == "panel-resender" and t.is_alive()]
+    idle = ubt.PANEL_SCENARIOS["idle"][0]
+    assert pushed[-1] == idle
+    landed = len(pushed)
+    ubt.time.sleep(0.05)
+    assert len(pushed) == landed   # nothing arrives after the idle panel
