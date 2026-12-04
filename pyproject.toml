@@ -37,8 +37,12 @@ classifiers = [
 tui = ["textual>=8.0.0"]
 compression = ["Pillow>=10.0.0", "lz4>=4.0.0"]
 exr = ["OpenEXR>=3.0.0", "imath>=0.0.1"]
+# ramms-bag: compressed camera frames (Pillow), compressed MCAP chunks (zstandard, lz4) and mounts YAML.
+# OpenCV is used when present (faster JPEG decoding and camera conversion) but not required: it pins NumPy.
+bag = ["Pillow>=10.0.0", "zstandard>=0.21", "lz4>=4.0.0", "PyYAML>=5.4"]
 ws = ["websockets>=12.0"]
-all = ["textual>=8.0.0", "Pillow>=10.0.0", "lz4>=4.0.0", "OpenEXR>=3.0.0", "imath>=0.0.1", "websockets>=12.0"]
+all = ["textual>=8.0.0", "Pillow>=10.0.0", "lz4>=4.0.0", "OpenEXR>=3.0.0", "imath>=0.0.1", "websockets>=12.0",
+       "zstandard>=0.21", "PyYAML>=5.4"]
 dev = ["pytest>=8.0", "websockets>=12.0"]
 
 [project.scripts]

@@ -11,11 +11,20 @@ What goes where (RAMMP Gen 1.5 topic names, RammsUI's default stream ids):
     segmentation  the scene frame + /perception/object_detections_raw label_image
                                                 -> ch 2 engine/overlay, ch 3 engine/overlay/segmentation
     segmenter     /perception/scene_segmenter/overlay/compressed (needs Pillow) -> ch 2 engine/overlay
+  every other camera (an image topic with a <camera>/camera_info, Image or CompressedImage, e.g. the
+  fisheyes' /fisheye_front_left/image_raw/compressed) -> ch 10, 11, ... camera/<name>/color
+                                                (+ intrinsics, pose from TF; see cameras.py)
 
 Both camera streams carry their intrinsics and the camera's pose. The UI bridge sends them on the depth
 frames only; RammsUI takes them from either, and on both the colour stream gets a projector of its own.
 The pose is the camera's body frame in base_link, sent "relative", so the UE stream receiver -- not the
 world origin -- stands for the robot's base.
+
+The other cameras are sent for RammsUI to project (each colour stream with intrinsics and a pose gets a
+projector). RammsUI's projection is a pinhole one, so a fisheye or distorted camera is converted first
+(--convert auto): resampled into a pinhole image, sent with that pinhole's K. Unconverted, its metadata
+intrinsics also carry its distortion_model and d. Poses missing from the bag's TF (the fisheye mounts
+are solved after recording) come from --camera-mounts.
 
 Staleness (time_since_detection_s) is counted from the last time the 5 Hz segmenter actually saw an
 object, not from the tracker's state: a tracker carrying an object forward is not a sighting (the
@@ -34,6 +43,14 @@ from ramms_tools.ros_ue import (
     camera_extrinsic,
     detection_to_ue_object,
     display_joint_targets,
+)
+from ramms_tools.bagplay.cameras import (
+    CameraModel,
+    PinholeConversion,
+    decode_image,
+    find_cameras,
+    load_camera_mounts,
+    wants_conversion,
 )
 from ramms_tools.rosbag import open_bag
 
@@ -75,6 +92,7 @@ class StreamIds:
 
 # One channel per stream: the UE sink keeps only the latest message per (channel, type) per tick.
 CHANNELS = {"scene_color": 0, "scene_depth": 1, "overlay_color": 2, "overlay_segmentation": 3, "overlay_depth": 4}
+CAMERA_CHANNEL0 = 10    # the other cameras: 10, 11, ... in name order
 GROUPS = {"scene": "camera/scene", "overlay": "overlay"}
 
 
@@ -90,6 +108,10 @@ class PlayOptions:
     joints: bool = True
     joints_hz: float = 10.0
     gripper_closed_rad: float = 0.793
+    cameras: str = "all"            # the other cameras: "all", "none", or names separated by commas
+    convert: str = "auto"           # see cameras.CONVERT_MODES
+    convert_max_fov: float = 140.0  # widest a fisheye's pinhole view goes, degrees across
+    camera_fps: float = 15.0        # per other camera; 0 = every frame
 
 
 @dataclass
@@ -129,7 +151,7 @@ class BagSession:
     front and stays a pure function of time.
     """
 
-    def __init__(self, path, log=print):
+    def __init__(self, path, log=print, camera_mounts=None):
         self.path = path
         self.reader = open_bag(path)
         self.topics = self.reader.topics
@@ -139,6 +161,18 @@ class BagSession:
             if topic in self.topics:
                 for raw in self.reader.messages(topics=[topic]):
                     self.tf.add(self.reader.decode(raw), static=static)
+        # After the bag's own TF, so a mount replaces the bag's edge for the same frame.
+        self.mounts = load_camera_mounts(camera_mounts, BASE_FRAME) if camera_mounts else None
+        if self.mounts:
+            self.tf.add(self.mounts, static=True)
+        self.cameras = find_cameras(self.topics, exclude=(SCENE_COLOR, SCENE_DEPTH, WRIST_COLOR, WRIST_DEPTH,
+                                                          SEGMENTER_JPEG))
+        self.camera_models = {}
+        for cam in self.cameras:
+            info = self.reader.first(cam.info_topic)
+            if info:
+                self.camera_models[cam.name] = CameraModel.from_info(info)
+        self.cameras = [c for c in self.cameras if c.name in self.camera_models]
         self.info = {t: self.reader.first(t) for t in (SCENE_INFO, SCENE_DEPTH_INFO, WRIST_INFO, WRIST_DEPTH_INFO)
                      if self.has(t)}
         tracked = self._objects(TRACKED)
@@ -243,6 +277,25 @@ class Player:
         self._colour_unsendable = set()   # cameras whose colour encoding cannot be sent: nothing to wait for
         self._last_joints_ns = None
         self._warned = set()
+        self.cameras = self._select_cameras()
+        self._camera_by_topic = {c.image_topic: c for c in self.cameras}
+        self._camera_channel = {c.name: CAMERA_CHANNEL0 + i for i, c in enumerate(session.cameras)}
+        self._camera_last_ns = {}
+        self.conversions = {}           # camera name -> PinholeConversion, made at its first frame
+
+    def _select_cameras(self):
+        want = self.options.cameras
+        if want == "none":
+            return []
+        if want == "all":
+            return list(self.session.cameras)
+        names = [n.strip() for n in want.split(",") if n.strip()]
+        known = {c.name: c for c in self.session.cameras}
+        missing = [n for n in names if n not in known]
+        if missing:
+            raise ValueError(f"--cameras: {', '.join(missing)} not in this bag (it has: "
+                             f"{', '.join(known) or 'no other cameras'})")
+        return [known[n] for n in names]
 
     # ── what is played ───────────────────────────────────────────
 
@@ -254,6 +307,7 @@ class Player:
             wanted.append(JOINTS)
         wanted += {"wrist": [WRIST_COLOR, WRIST_DEPTH], "segmentation": [RAW], "segmenter": [SEGMENTER_JPEG]}.get(
             self.overlay, [])
+        wanted += [c.image_topic for c in self.cameras]
         return [t for t in wanted if t in self.session.topics]
 
     def warn(self, key, text):
@@ -303,6 +357,7 @@ class Player:
         rate = self.options.rate
         b0, w0 = start, self.clock()
         self._last_joints_ns = None   # each pass starts the joint throttle again (--loop)
+        self._camera_last_ns = {}     # and the other cameras' pacing: the bag's clock starts over
         played = 0
         for raw in self.session.reader.messages(topics=topics, start_ns=start, end_ns=end):
             played += 1
@@ -357,6 +412,8 @@ class Player:
             self._segmentation(self.session.reader.decode(raw))
         elif t == SEGMENTER_JPEG:
             self._segmenter_jpeg(self.session.reader.decode(raw))
+        elif t in self._camera_by_topic:
+            self._other_camera(raw, self._camera_by_topic[t])
         elif t == TRACKED:
             self._objects(self.session.reader.decode(raw, keep_data=False))
         elif t == JOINTS:
@@ -408,6 +465,55 @@ class Player:
                              height=h, data=packed(image, bpp), fmt=enc, metadata=meta)
             self._colour_sent.add(group)
         self.stats.count(slot)
+
+    # ── the other cameras ────────────────────────────────────────
+
+    def conversion_for(self, name):
+        """The camera's PinholeConversion under the options, or None when it is sent as recorded."""
+        if name not in self.conversions:
+            model = self.session.camera_models[name]
+            self.conversions[name] = (PinholeConversion(model, self.options.convert_max_fov)
+                                      if wants_conversion(model, self.options.convert) else None)
+            conv = self.conversions[name]
+            self.log(f"  {name}: " + (conv.describe() if conv else
+                                     f"sent as recorded ({model.model or 'pinhole'} {model.width}x{model.height})"))
+            if conv is None and model.is_distorted:
+                self.warn(f"distorted:{name}", f"{name} is a {model.model} camera sent unconverted; RammsUI projects "
+                                               f"through a pinhole model, so it will land in the wrong places "
+                                               f"(--convert auto converts it)")
+        return self.conversions[name]
+
+    def _other_camera(self, raw, cam):
+        fps = self.options.camera_fps
+        last = self._camera_last_ns.get(cam.name)
+        if fps > 0 and last is not None and raw.timestamp_ns - last < 0.95e9 / fps:
+            return
+        msg = self.session.reader.decode(raw)
+        image, fmt = decode_image(msg, cam.compressed)
+        if image is None:
+            self.warn(f"decode:{cam.name}", f"{cam.name}: {fmt}; its frames are not sent")
+            return
+        model = self.session.camera_models[cam.name]
+        if (image.shape[1], image.shape[0]) != (model.width, model.height):
+            self.warn(f"size:{cam.name}", f"{cam.info_topic} is {model.width}x{model.height} but the images are "
+                                          f"{image.shape[1]}x{image.shape[0]}; {cam.name} is not sent")
+            return
+        conv = self.conversion_for(cam.name)
+        if conv is not None:
+            image = conv(image)
+        meta = {"intrinsics": conv.intrinsics() if conv is not None else model.intrinsics()}
+        frame = msg["header"]["frame_id"]
+        try:
+            meta["transform"] = camera_extrinsic(self.session.tf, BASE_FRAME, frame, msg["header"]["stamp_ns"])
+            meta["transform_space"] = "relative"
+        except LookupError as exc:
+            self.warn(f"tf:{frame}", f"no pose for {frame} in {BASE_FRAME} ({exc}); {cam.name} goes without one, so "
+                                     f"RammsUI does not project it (--camera-mounts adds mounts the bag lacks)")
+        self.sinks.video(channel=self._camera_channel[cam.name], kind="color", stream_id=cam.stream_id,
+                         group=cam.group, width=image.shape[1], height=image.shape[0],
+                         data=image.tobytes(), fmt=fmt, metadata=meta)
+        self._camera_last_ns[cam.name] = raw.timestamp_ns
+        self.stats.count(cam.name)
 
     # ── the overlay's segmentation ───────────────────────────────
 
