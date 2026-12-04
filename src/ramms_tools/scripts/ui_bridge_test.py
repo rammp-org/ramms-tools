@@ -176,10 +176,14 @@ def _positive_int(text):
 
 
 def _positive_float(text):
-    """argparse type: --fps 0 would divide by zero when spacing the channels."""
+    """argparse type: --fps 0 would divide by zero when spacing the channels.
+
+    nan passes a "> 0" test by failing every comparison, and as an interval it waits not at all:
+    --resend-interval nan would send the panel as fast as the bridge takes it. inf would never send.
+    """
     value = float(text)
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be greater than 0")
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a number greater than 0")
     return value
 
 
