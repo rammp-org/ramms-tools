@@ -244,6 +244,17 @@ def test_next_is_offered_only_where_the_screen_can_move_a_step_on(monkeypatch, s
     real = screen.update_panel
     monkeypatch.setattr(screen, "update_panel", lambda pan: (pushed.append(pan), real(pan)))
     operator = Operator(screen)
+    if not tty and not no_taps:
+        # Without a terminal the resend steps wait for a tap with no bound: tap their panels.
+        real_poll = screen.poll_events
+        resent = set(ubt._button_ids(ubt.PANEL_SCENARIOS["stress"][0], ubt.PANEL_SCENARIOS["long-message"][0]))
+
+        def poll(since=0):
+            shown = screen.on_screen_buttons() if screen.panel else []
+            if shown and shown[0] in resent and not any(e["seq"] > since for e in screen.events):
+                screen.post({"event_type": "button_press", "button_id": shown[0]})
+            return real_poll(since)
+        monkeypatch.setattr(screen, "poll_events", poll)
     _run(monkeypatch, screen, operator, tty=tty, no_taps=no_taps, timeout=2.0)  # no-tty panel waits run out
     assert getattr(ubt, panel) in pushed
     other = "ENTER_PANEL" if panel == "NEXT_PANEL" else "NEXT_PANEL"
@@ -310,6 +321,10 @@ def test_without_a_terminal_panel_steps_still_take_taps_and_the_rest_read_a_line
     # the panels under test round-trip their buttons; everything else reads stdin as before
     assert "Selection panel" not in inputs and "Button styles" not in inputs
     assert "Idle panel" in inputs and "Progress advances" in inputs and "Arm stowed" in inputs
+    # the resend steps keep their panel's buttons, so they wait for a tap, unbounded, not for a line
+    assert "The same panel, sent again and again" not in inputs and "Long message" not in inputs
+    assert out.count("no tty: waiting until one is tapped") == 2
+    assert out.count("the panel was sent again") == 2
 
 
 # ── _await_step ──────────────────────────────────────────────────────

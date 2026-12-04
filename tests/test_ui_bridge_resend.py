@@ -91,6 +91,21 @@ def test_stop_returns_only_once_the_push_in_flight_has_landed(capsys):
     assert len(client.sent) == landed   # nothing arrives after stop() returned
 
 
+class TimingOut:
+    def update_panel(self, pan):
+        raise TimeoutError("timed out")
+
+
+def test_a_timed_out_push_ends_the_resends_and_is_reported(capsys):
+    # A read timeout escapes BridgeClient as TimeoutError, not BridgeError: it used to end the
+    # worker with no error recorded, so the step reported a clean run.
+    resender = ubt.PanelResender(TimingOut(), ubt.PANEL_SCENARIOS["stress"][0], 0.0)
+    assert _wait(lambda: resender.error is not None)
+    resender.stop()
+    assert resender.error == "timed out" and resender.pushes == 0
+    assert "stopped on an error: timed out" in capsys.readouterr().out
+
+
 def test_panel_repeat_with_pct_sends_that_progress_panel_again(monkeypatch, capsys):
     client = Recorder()
     monkeypatch.setattr(ubt.time, "sleep", lambda s: None)

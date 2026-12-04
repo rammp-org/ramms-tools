@@ -3239,8 +3239,10 @@ class PanelResender:
         while not self._stop.wait(self.interval):
             try:
                 self.client.update_panel(reordered if self.pushes % 2 == 0 else self.pan)
-            except BridgeError as exc:
-                self.error = str(exc)
+            except (BridgeError, OSError) as exc:
+                # A read that times out escapes BridgeClient as TimeoutError (an OSError), not
+                # BridgeError; either way the resends end, and stop() reports why.
+                self.error = str(exc) or type(exc).__name__
                 return
             self.pushes += 1
 
@@ -3293,11 +3295,16 @@ class StepTaps(NamedTuple):
 
     rebaseline: the step's action waits for taps of its own, so only what comes after it
     may move the step on -- otherwise the tap the action just used would, at once.
+
+    by_tap: the step's own panel buttons move it on even with no terminal, where it then
+    waits for one as long as it takes instead of reading a line -- for a step that is not
+    checked but whose panel stays up and keeps its buttons (the resend steps).
     """
     buttons: tuple = ()
     objects: tuple = ()
     checked: bool = False
     rebaseline: bool = False
+    by_tap: bool = False
 
 
 def _button_ids(*panels):
@@ -3423,11 +3430,11 @@ def _walkthrough_steps(client, args):
          "          where you scrolled it. A flash, or a message jumping back to the top, is\n"
          "          the failure. Tap a button to go on.",
          # For looking at, as long as it takes: not bounded by --timeout.
-         _panel_taps("stress")._replace(checked=False)),
+         _panel_taps("stress")._replace(checked=False, by_tap=True)),
         ("Long message", lambda: _resend(client, args, "long-message"),
          PANEL_SCENARIOS["long-message"][1] + "\n          It is sent again every "
          f"{getattr(args, 'resend_interval', 0.5):g} s too: scroll it, and it stays where you leave it.",
-         _panel_taps("long-message")._replace(checked=False)),
+         _panel_taps("long-message")._replace(checked=False, by_tap=True)),
         ("Button styles", lambda: _walkthrough_styles(client, "styles"),
          PANEL_SCENARIOS["styles"][1] + "\n          Tap \"unavailable\": today it still reports a press.",
          _panel_taps("styles")),
@@ -3551,15 +3558,18 @@ def _walkthrough_steps(client, args):
                 if taps.rebaseline and since is not None:
                     since = _current_sequence(client)
                 print(f"  expect: {expectation}")
-                if args.no_taps or not (_can_poll_stdin() or taps.checked):
+                if args.no_taps or not (_can_poll_stdin() or taps.checked or taps.by_tap):
                     # No taps wanted, or no terminal to notice Enter in while also watching for taps.
                     input("  press Enter to continue ")
                 elif _can_poll_stdin():
                     print(_step_prompt(taps))
                     _await_step(client, taps, since, args.timeout if taps.checked else None)
-                else:
+                elif taps.checked:
                     print(f"  tap any of {list(taps.buttons)} (no tty: waiting up to {args.timeout:.0f}s)")
                     _await_step(client, taps, since, args.timeout)
+                else:
+                    print(f"  tap any of {list(taps.buttons)} (no tty: waiting until one is tapped)")
+                    _await_step(client, taps, since)
             finally:
                 # A step that keeps something going for its duration (PanelResender) ends it here.
                 if hasattr(running, "stop"):
