@@ -299,8 +299,16 @@ class StreamSender:
             return
 
         if not droppable:
-            self._send_queue.put(msg)
-            return
+            # Wait for room, but not on a worker that has stopped after a send error: nothing would
+            # ever make room, and the caller would hang instead of seeing the disconnect.
+            while True:
+                if self._sock is None or self._shutdown_event.is_set():
+                    raise RuntimeError("Not connected")
+                try:
+                    self._send_queue.put(msg, timeout=0.2)
+                    return
+                except queue.Full:
+                    continue
 
         # Non-blocking mode — try to enqueue, evict oldest if full
         try:

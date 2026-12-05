@@ -139,3 +139,23 @@ def test_sender_sends_a_bare_clear_and_a_pose():
     assert sent[1][0].header.message_type == MessageType.METADATA_ONLY
     assert pose["type"] == "pose" and pose["frame"] == "odom" and pose["child_frame"] == "base_link"
     np.testing.assert_allclose(pose["orientation"], [0, 0, np.sqrt(0.5), np.sqrt(0.5)], atol=1e-9)
+
+
+def test_map_data_never_waits_on_a_stopped_worker():
+    # After a send error the worker stops; a full queue would then never empty. Map data, which waits for
+    # room rather than evicting, must see the disconnect instead of hanging.
+    import queue
+    import threading
+
+    sender = StreamSender(queue_size=1)
+    sender._sock = object()  # "connected"
+    sender._send_queue = queue.Queue(maxsize=1)
+    sender._send_queue.put_nowait("stuck")
+
+    def stop_worker_soon():
+        sender._shutdown_event.set()  # as _send_worker does on a send error
+        sender._sock = None
+
+    threading.Timer(0.3, stop_worker_soon).start()
+    with pytest.raises(RuntimeError):
+        sender.send_mesh_blocks(200, [mb.MeshBlock.removal((1, 2, 3))], 0.4)
