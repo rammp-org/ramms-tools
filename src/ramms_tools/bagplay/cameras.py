@@ -338,6 +338,52 @@ def find_cameras(topics, exclude=()):
     return [found[n] for n in sorted(found)]
 
 
+@dataclass(frozen=True)
+class DepthView:
+    """A camera's predicted depth, as the fisheye depth node publishes it: ``<stem>/depth/image`` (16UC1 mm) with
+    ``<stem>/depth/camera_info``, a pinhole view of its own (``<stem>_depth_view``, not the fisheye's lens), and
+    the colour that view was rendered from, ``<stem>/view/compressed``, the same size. Sent as a camera of its own
+    (colour and depth in one group), so RammsUI can draw it as a 3D surface or points."""
+    name: str                  # fisheye_front_left_depth
+    depth_topic: str
+    info_topic: str
+    color_topic: str | None
+    color_compressed: bool
+
+    @property
+    def group(self):
+        return f"camera/{self.name}"
+
+    @property
+    def color_stream_id(self):
+        return f"camera/{self.name}/color"
+
+    @property
+    def depth_stream_id(self):
+        return f"camera/{self.name}/depth"
+
+
+def find_depth_views(topics):
+    """Every ``<stem>/depth/image`` Image topic with a ``<stem>/depth/camera_info``, as DepthView s by name. Its
+    colour is ``<stem>/view/compressed`` or ``<stem>/view``, when the bag has one."""
+    found = []
+    for name, info in topics.items():
+        if not name.endswith("/depth/image") or info.type != "sensor_msgs/msg/Image" or not info.count:
+            continue
+        stem = name[: -len("/depth/image")]
+        info_topic = stem + "/depth/camera_info"
+        if info_topic not in topics:
+            continue
+        color, compressed = None, False
+        for topic in (stem + "/view/compressed", stem + "/view"):
+            t = topics.get(topic)
+            if t and t.count and t.type in IMAGE_TYPES:
+                color, compressed = topic, t.type.endswith("CompressedImage")
+                break
+        found.append(DepthView(stem.strip("/").split("/")[-1] + "_depth", name, info_topic, color, compressed))
+    return sorted(found, key=lambda v: v.name)
+
+
 def decode_image(msg, compressed):
     """An Image / CompressedImage dict as (H x W x C uint8 array, fmt): fmt "bgr8", "rgb8" or "mono8".
 
