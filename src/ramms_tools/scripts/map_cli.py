@@ -161,15 +161,16 @@ def cmd_send(args) -> int:
     _, _, blocks = _blocks(args)
     path = read_path(args.path) if args.path else []
     s = _connect(args)
+    interrupted = False
     try:
         t0 = time.time()
         n = s.send_mesh_blocks(args.channel, blocks, args.block_size, frame=args.frame, voxel_size=args.voxel_size,
                                epoch=args.epoch, clear=True, layer=args.layer, source="ramms-map",
                                max_bytes=args.max_kb * 1024)
-        print(f"sent {len(blocks)} blocks in {n} message(s), {time.time() - t0:.2f} s")
         if args.pose:
             x, y, yaw = args.pose
             s.send_pose(args.channel, (x, y, 0.0), mb.yaw_quaternion(yaw), frame=args.frame, layer=args.layer)
+        print(f"queued {len(blocks)} blocks in {n} message(s), {time.time() - t0:.2f} s")
         while path:
             start, base = time.time(), path[0][0]
             for t, p, q in path:
@@ -181,9 +182,13 @@ def cmd_send(args) -> int:
             if not args.loop:
                 break
     except KeyboardInterrupt:
-        pass
+        interrupted = True
     finally:
-        s.disconnect()
+        # Map messages are queued, not sent, when send_mesh_blocks returns: wait for them to go.
+        t1 = time.time()
+        s.disconnect(flush=not interrupted, flush_timeout=120.0)
+        if not interrupted:
+            print(f"sent, {time.time() - t1:.2f} s to drain the queue")
     return 0
 
 
@@ -193,7 +198,7 @@ def cmd_clear(args) -> int:
         s.send_mesh_blocks(args.channel, [], 0.4, frame=args.frame, epoch=args.epoch, clear=True, layer=args.layer)
         print(f"cleared layer {args.layer!r} on channel {args.channel}")
     finally:
-        s.disconnect()
+        s.disconnect(flush=True)
     return 0
 
 
@@ -215,13 +220,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         p.add_argument("--frame", default="odom", help="the frame the mesh and poses are in")
         p.add_argument("--layer", default="mesh")
         p.add_argument("--epoch", type=int, default=int(time.time()) & 0x7FFFFFFF,
-                       help="the map's epoch; a receiver drops older ones (default: now)")
+                       help="the map's epoch: a receiver clears its map when it changes (default: now)")
 
     p = sub.add_parser("info", help="what a mesh cuts into")
     common(p)
     p.set_defaults(func=cmd_info)
 
-    p = sub.add_parser("send", help="send a mesh, then optionally the chair's poses")
+    p = sub.add_parser("send", help="send a mesh, then optionally the robot's poses")
     common(p)
     connection(p)
     p.add_argument("--voxel-size", type=float, default=None)
