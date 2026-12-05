@@ -277,8 +277,13 @@ class StreamSender:
             else:
                 q.task_done()
 
-    def _send_msg(self, msg: StreamMessage) -> None:
-        """Enqueue a message (non-blocking) or send synchronously if queue_size=0."""
+    def _send_msg(self, msg: StreamMessage, droppable: bool = True) -> None:
+        """Enqueue a message (non-blocking) or send synchronously if queue_size=0.
+
+        ``droppable=False`` (map data) waits for room in the queue instead of evicting the
+        oldest message. A frame sent later on a full queue can still evict it, so send map data
+        from a sender of its own, as the bridge does, or with ``queue_size=0``.
+        """
         if self._closing:
             raise RuntimeError("Sender is closing")
         if self._sock is None:
@@ -291,6 +296,10 @@ class StreamSender:
                 if sock is None:
                     raise RuntimeError("Not connected")
                 sock.sendall(msg.serialize())
+            return
+
+        if not droppable:
+            self._send_queue.put(msg)
             return
 
         # Non-blocking mode — try to enqueue, evict oldest if full
@@ -636,6 +645,72 @@ class StreamSender:
             meta["MaterialScalarParameters"] = material_params
         msg.set_metadata_string(json.dumps(meta))
         msg.payload = data if isinstance(data, bytes) else bytes(data)
+        self._send_msg(msg)
+
+    def send_mesh_blocks(
+        self,
+        channel: int,
+        blocks,
+        block_size: float,
+        *,
+        frame: str = "odom",
+        voxel_size: Optional[float] = None,
+        epoch: int = 0,
+        clear: bool = False,
+        layer: str = "mesh",
+        source: Optional[str] = None,
+        max_bytes: int = 256 * 1024,
+        timestamp_us: Optional[int] = None,
+    ) -> int:
+        """Send map blocks as MESH_BLOCKS (0x07) messages of at most ``max_bytes`` each.
+
+        ``blocks`` are :class:`ramms_tools.streaming.meshblocks.MeshBlock` (a block with no
+        vertices removes that block). ``clear`` goes on the first message only. Map messages are
+        never dropped by this sender's queue (see ``_send_msg``). Returns the messages sent; with
+        no blocks and ``clear``, one empty message still carries the clear.
+        """
+        from ramms_tools.streaming import meshblocks as mb
+
+        parts = list(mb.iter_parts(list(blocks), max_bytes)) or ([[]] if clear else [])
+        stamp = timestamp_us if timestamp_us is not None else StreamHeader.now_timestamp()
+        for i, part in enumerate(parts):
+            msg = StreamMessage()
+            msg.header.message_type = MessageType.MESH_BLOCKS
+            msg.header.channel_id = channel
+            msg.header.sequence_num = self._next_seq(channel)
+            msg.header.timestamp = stamp
+            meta = mb.mesh_metadata(block_size, len(part), frame=frame, voxel_size=voxel_size, epoch=epoch,
+                                    clear=clear and i == 0, layer=layer, source=source, part=i + 1, parts=len(parts))
+            msg.set_metadata_string(json.dumps(meta))
+            msg.payload = mb.pack_blocks(part, block_size)
+            self._send_msg(msg, droppable=False)
+        return len(parts)
+
+    def send_pose(
+        self,
+        channel: int,
+        position,
+        orientation,
+        *,
+        frame: str = "odom",
+        child_frame: str = "base_link",
+        layer: str = "mesh",
+        timestamp_us: Optional[int] = None,
+    ) -> None:
+        """Send the chair's pose in the map's frame (a METADATA_ONLY message on the map's channel).
+
+        ``position`` in metres, ``orientation`` a quaternion (x, y, z, w), ROS convention. A pose
+        is superseded by the next, so it may be dropped like a frame.
+        """
+        from ramms_tools.streaming import meshblocks as mb
+
+        msg = StreamMessage()
+        msg.header.message_type = MessageType.METADATA_ONLY
+        msg.header.channel_id = channel
+        msg.header.sequence_num = self._next_seq(channel)
+        msg.header.timestamp = timestamp_us if timestamp_us is not None else StreamHeader.now_timestamp()
+        msg.set_metadata_string(json.dumps(mb.pose_metadata(position, orientation, frame=frame,
+                                                            child_frame=child_frame, layer=layer)))
         self._send_msg(msg)
 
     def send_mask(

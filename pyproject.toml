@@ -62,6 +62,7 @@ ramms-bag = "ramms_tools.scripts.bag_cli:main"
 ramms-control = "ramms_tools.scripts.control_cli:main"
 ramms-curb = "ramms_tools.scripts.curb_cli:main"
 ramms-sensors = "ramms_tools.scripts.sensors_cli:main"
+ramms-map = "ramms_tools.scripts.map_cli:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "ramms_tools.__version__"}

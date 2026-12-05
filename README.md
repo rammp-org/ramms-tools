@@ -935,6 +935,46 @@ Requires the `exr` optional dependency for capture replay:
 pip install 'ramms-tools[exr]'   # OpenEXR + Imath
 ```
 
+### `ramms-map` — Send a map's mesh to RammpUI
+
+Sends a surface mesh (a PLY, such as nvblox's `save_ply` output) to RammpUI's map the way the
+robot's bridge does, so the map's display can be worked on without ROS or a mapper. The mesh is
+cut into blocks and sent as `MESH_BLOCKS` (`0x07`) messages on the map channel (200); the chair's
+pose in the map's frame follows as `METADATA_ONLY` messages on the same channel.
+
+```bash
+ramms-map info map.ply --block-size 0.4             # blocks, packed size, messages
+ramms-map send map.ply --block-size 0.4 --voxel-size 0.05
+ramms-map send map.ply --path odom.csv --loop       # then replay the chair's path: t,x,y,yaw per line
+ramms-map send map.ply --pose 1.2 0.0 1.57          # one pose: x, y (m), yaw (rad)
+ramms-map clear                                     # forget the map in the UI
+```
+
+Block size is the mapper's: nvblox's blocks are 8 voxels (0.4 m at 5 cm, 0.16 m at 2 cm). The
+first message of a send carries `clear`, so the UI drops what it had; `--epoch` (default: now)
+tells it which map is newest.
+
+#### The format
+
+`ramms_tools.streaming.meshblocks` is the reference implementation; RammsStreaming's README and
+the bridge follow it, and all three test against `tests/fixtures/mesh_blocks_golden.bin`.
+
+```python
+from ramms_tools.streaming import StreamSender, meshblocks as mb
+
+blocks = mb.split_mesh(positions, triangles, 0.4, colors, normals)   # or MeshBlock(...) yourself
+with StreamSender(queue_size=0) as s:
+    s.send_mesh_blocks(200, blocks, 0.4, voxel_size=0.05, epoch=1, clear=True)
+    s.send_pose(200, (1.2, 0.0, 0.0), mb.yaw_quaternion(1.57))
+    s.send_mesh_blocks(200, [mb.MeshBlock.removal((3, -4, 1))], 0.4, epoch=1)  # one block gone
+```
+
+Each block is its index (int16 × 3), vertex and triangle counts (uint16), block-relative 16-bit
+positions (up to half a block outside it), RGB colours, octahedral normals (int8 × 2) and 16-bit
+triangle indices: about 21 bytes per vertex, a third of nvblox's own message. Coordinates are in
+the map's frame in ROS's convention (metres, right-handed, z up). Map messages are never dropped
+by the sender's queue; poses may be, as each supersedes the last.
+
 ### `ramms-bag` — Replay a recorded RAMMP bag into RammpUI
 
 Plays a ROS 2 bag recorded on the robot into a running RammpUI (PIE, `-game` or
