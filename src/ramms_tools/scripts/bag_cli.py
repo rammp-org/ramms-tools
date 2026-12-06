@@ -12,6 +12,7 @@ Usage:
     ramms-bag play BAG --dry-run               # no network: what would be sent
     ramms-bag play BAG --camera-mounts cameras.yaml   # poses for cameras the bag's TF lacks (fisheyes)
     ramms-bag play BAG --cameras fisheye_front_left,fisheye_front_right --camera-fps 30
+    ramms-bag play BAG --cameras none --depth-views fisheye_front_left_depth   # one fisheye's predicted depth
     ramms-bag info BAG --camera-mounts calibration.json
 
 BAG is a rosbag2 directory (sqlite3 .db3 or MCAP .mcap files), or one such file. A zipped bag has to be
@@ -28,6 +29,10 @@ What it sends:
 - RMSS: every other camera in the bag (an image topic with a camera_info; Image or CompressedImage), as
   camera/<name>/color with its intrinsics and pose, for RammsUI to project. A fisheye or distorted camera is
   converted to a pinhole image first (--convert auto), since RammsUI projects through a pinhole model.
+- RMSS: every predicted depth view (a <stem>/depth/image with its <stem>/depth/camera_info, e.g. the fisheye
+  depth node's /fisheye_depth/fisheye_front_left/depth/image) as a camera of its own, camera/<name>_depth:
+  the view's colour (<stem>/view/compressed) and its depth, both with the view's intrinsics and pose, so
+  RammsUI can draw it as a 3D surface or points (--depth-views).
 
 On exit (the end, Ctrl-C or an error) the UI is put back: detections cleared, the overlay window closed,
 the joints restored.
@@ -62,7 +67,7 @@ def _ids_from(client, log=print):
 
 
 def cmd_info(args):
-    from ramms_tools.bagplay.player import (BagSession, JOINTS, RAW, SCENE_COLOR, SCENE_INFO, TRACKED, WRIST_COLOR,
+    from ramms_tools.bagplay.player import (BagSession, JOINTS, RAW, SCENE_INFO, TRACKED, WRIST_COLOR,
                                             WRIST_INFO, BASE_FRAME, intrinsics_of)
     from ramms_tools.ros_ue import camera_extrinsic
     s = BagSession(args.bag, camera_mounts=args.camera_mounts)
@@ -70,12 +75,14 @@ def cmd_info(args):
     for name, t in sorted(s.topics.items()):
         rate = t.count / max((t.last_ns - t.first_ns) / 1e9, 1e-9) if t.count > 1 else 0.0
         print(f"  {t.count:>6}  {rate:6.1f} Hz  {name}  ({t.type})")
-    for label, image_topic, info_topic in (("scene", SCENE_COLOR, SCENE_INFO), ("wrist", WRIST_COLOR, WRIST_INFO)):
+    for label, image_topic, info_topic in (("scene", s.scene_color, SCENE_INFO), ("wrist", WRIST_COLOR, WRIST_INFO)):
         info = s.info.get(info_topic)
         if not s.has(image_topic) or not info:
             print(f"{label} camera: not in this bag")
             continue
-        first = s.reader.decode(next(s.reader.messages(topics=[image_topic])), keep_data=False)
+        first = s.reader.decode(next(s.reader.messages(topics=[image_topic])), keep_data=label == "scene")
+        if label == "scene":
+            first = s.scene_image(first) or {**first, "width": 0, "height": 0, "encoding": "undecodable"}
         k = intrinsics_of(info)
         try:
             pose = camera_extrinsic(s.tf, BASE_FRAME, first["header"]["frame_id"], first["header"]["stamp_ns"])
@@ -104,6 +111,18 @@ def cmd_info(args):
         print(f"camera {cam.name} -> {cam.stream_id}: {cam.image_topic}, {model.width}x{model.height} {lens}, "
               f"fx {model.fx:.2f} fy {model.fy:.2f} cx {model.cx:.2f} cy {model.cy:.2f}; {sent}; "
               f"pose in {BASE_FRAME}: {pose_text}")
+    for view in s.depth_views:
+        info = s.info[view.info_topic]
+        k = intrinsics_of(info)
+        try:
+            pose = camera_extrinsic(s.tf, BASE_FRAME, info["header"]["frame_id"], info["header"]["stamp_ns"])
+            pose_text = ", ".join(f"{key} {pose[key] + 0.0:.2f}" for key in ("x", "y", "z", "roll", "pitch", "yaw"))
+        except LookupError:
+            pose_text = "none"
+        count = s.topics[view.depth_topic].count
+        print(f"depth view {view.name} -> {view.group}: {view.depth_topic} ({count} frames), "
+              f"{info['width']}x{info['height']} fx {k['fx']:.2f} fy {k['fy']:.2f}, colour "
+              f"{view.color_topic or 'none'}; pose in {BASE_FRAME}: {pose_text}")
     if s.has(TRACKED):
         print(f"tracked objects: {len(s.tracked_ids)} ids: {', '.join(s.tracked_ids)}")
     if s.has(RAW):
@@ -124,7 +143,7 @@ def cmd_play(args):
                           positions=args.positions, objects=not args.no_objects, joints=not args.no_joints,
                           joints_hz=args.joints_hz, gripper_closed_rad=args.gripper_closed_rad,
                           cameras=args.cameras, convert=args.convert, convert_max_fov=args.convert_max_fov,
-                          camera_fps=args.camera_fps)
+                          camera_fps=args.camera_fps, depth_views=args.depth_views)
     session = BagSession(args.bag, camera_mounts=args.camera_mounts)
     if args.dry_run:
         sinks = RecordingSinks()
@@ -236,6 +255,9 @@ def _camera_args(p, play):
     if play:
         p.add_argument("--cameras", default="all",
                        help="which of the other cameras to send: all, none, or names separated by commas "
+                            "(see ramms-bag info)")
+        p.add_argument("--depth-views", default="all",
+                       help="which predicted depth views to send: all, none, or names separated by commas "
                             "(see ramms-bag info)")
         p.add_argument("--camera-fps", type=float, default=15.0,
                        help="frames per second per other camera (0 = every frame)")

@@ -14,6 +14,12 @@ What goes where (RAMMP Gen 1.5 topic names, RammsUI's default stream ids):
   every other camera (an image topic with a <camera>/camera_info, Image or CompressedImage, e.g. the
   fisheyes' /fisheye_front_left/image_raw/compressed) -> ch 10, 11, ... camera/<name>/color
                                                 (+ intrinsics, pose from TF; see cameras.py)
+  every predicted depth view (<stem>/depth/image with <stem>/depth/camera_info, and its colour
+  <stem>/view/compressed, e.g. /fisheye_depth/fisheye_front_left/...) -> the next two channels,
+                                                camera/<name>_depth/color and /depth (one camera, pinhole)
+
+The scene camera's colour may be recorded compressed (/scene_camera/color/image_raw/compressed); it is
+decoded and sent the same way.
 
 Both camera streams carry their intrinsics and the camera's pose. The UI bridge sends them on the depth
 frames only; RammsUI takes them from either, and on both the colour stream gets a projector of its own.
@@ -37,6 +43,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+import numpy as np
+
 from ramms_tools.ros_ue import (
     SightingTracker,
     TfBuffer,
@@ -47,8 +55,10 @@ from ramms_tools.ros_ue import (
 from ramms_tools.bagplay.cameras import (
     CameraModel,
     PinholeConversion,
+    can_decode_compressed,
     decode_image,
     find_cameras,
+    find_depth_views,
     load_camera_mounts,
     wants_conversion,
 )
@@ -112,6 +122,7 @@ class PlayOptions:
     convert: str = "auto"           # see cameras.CONVERT_MODES
     convert_max_fov: float = 140.0  # widest a fisheye's pinhole view goes, degrees across
     camera_fps: float = 15.0        # per other camera; 0 = every frame
+    depth_views: str = "all"        # the predicted depth views: "all", "none", or names separated by commas
 
 
 @dataclass
@@ -143,6 +154,15 @@ def packed(image, bytes_per_pixel):
     return b"".join(bytes(data[y * step:y * step + row]) for y in range(h))
 
 
+def packed_depth(image):
+    """A 16-bit depth Image's pixels as tightly packed little-endian rows, as RMSS reads them: a big-endian
+    image (is_bigendian) has each pixel's bytes swapped."""
+    data = packed(image, 2)
+    if image.get("is_bigendian"):
+        data = np.frombuffer(data, ">u2").astype("<u2").tobytes()
+    return data
+
+
 class BagSession:
     """A bag opened for playback, with what has to be known before the first frame.
 
@@ -165,16 +185,24 @@ class BagSession:
         self.mounts = load_camera_mounts(camera_mounts, BASE_FRAME) if camera_mounts else None
         if self.mounts:
             self.tf.add(self.mounts, static=True)
-        self.cameras = find_cameras(self.topics, exclude=(SCENE_COLOR, SCENE_DEPTH, WRIST_COLOR, WRIST_DEPTH,
-                                                          SEGMENTER_JPEG))
+        # The scene camera's colour, raw or (newer bags) JPEG.
+        self.scene_color = SCENE_COLOR
+        self.scene_compressed = False
+        if not self.has(SCENE_COLOR) and self.has(SCENE_COLOR + "/compressed"):
+            self.scene_color, self.scene_compressed = SCENE_COLOR + "/compressed", True
+        self.cameras = find_cameras(self.topics, exclude=(SCENE_COLOR, SCENE_COLOR + "/compressed", SCENE_DEPTH,
+                                                          WRIST_COLOR, WRIST_DEPTH, SEGMENTER_JPEG))
+        self.depth_views = find_depth_views(self.topics, reserved={c.name for c in self.cameras})
         self.camera_models = {}
         for cam in self.cameras:
             info = self.reader.first(cam.info_topic)
             if info:
                 self.camera_models[cam.name] = CameraModel.from_info(info)
         self.cameras = [c for c in self.cameras if c.name in self.camera_models]
-        self.info = {t: self.reader.first(t) for t in (SCENE_INFO, SCENE_DEPTH_INFO, WRIST_INFO, WRIST_DEPTH_INFO)
+        self.info = {t: self.reader.first(t) for t in (SCENE_INFO, SCENE_DEPTH_INFO, WRIST_INFO, WRIST_DEPTH_INFO,
+                                                       *(v.info_topic for v in self.depth_views))
                      if self.has(t)}
+        self.depth_views = [v for v in self.depth_views if v.info_topic in self.info]
         tracked = self._objects(TRACKED)
         raw = self._objects(RAW)
         self.tracker = SightingTracker(raw, tracked) if tracked else None
@@ -184,12 +212,27 @@ class BagSession:
         self.classes = sorted({o["perception_class"] for _, objs in raw for o in objs})
         self.class_value = {c: i + 1 for i, c in enumerate(self.classes)}
         self.scene_size = None
-        if self.has(SCENE_COLOR):
-            first = self.reader.decode(next(self.reader.messages(topics=[SCENE_COLOR])), keep_data=False)
-            self.scene_size = (first["width"], first["height"])
+        if self.has(self.scene_color):
+            if self.scene_compressed:
+                image = self.scene_image(self.reader.decode(next(self.reader.messages(topics=[self.scene_color]))))
+                self.scene_size = (image["width"], image["height"]) if image else None
+            else:
+                first = self.reader.decode(next(self.reader.messages(topics=[SCENE_COLOR])), keep_data=False)
+                self.scene_size = (first["width"], first["height"])
         self.has_wrist = self.has(WRIST_COLOR)
         self.has_segmentation = self.has(RAW)
         self.has_segmenter_jpeg = self.has(SEGMENTER_JPEG)
+
+    def scene_image(self, msg):
+        """A scene colour message as an Image dict (a compressed one decoded to bgr8), or None if undecodable."""
+        if not self.scene_compressed:
+            return msg
+        array, fmt = decode_image(msg, True)
+        if array is None:
+            return None
+        h, w = array.shape[:2]
+        return {"header": msg["header"], "width": w, "height": h, "encoding": fmt, "step": w * 3,
+                "data": array.tobytes()}
 
     def has(self, topic):
         """Messages on the topic. A recorder lists a topic it subscribed to even when nothing was published."""
@@ -243,7 +286,7 @@ class BagSession:
                                         end_ns=stamp_ns + 1_000_000_000):
             m = self.reader.decode(raw)
             if abs(m["header"]["stamp_ns"] - stamp_ns) <= tolerance_ns:
-                return np.frombuffer(packed(m, 2), "<u2").reshape(m["height"], m["width"])
+                return np.frombuffer(packed_depth(m), "<u2").reshape(m["height"], m["width"])
         return None
 
     def close(self):
@@ -282,6 +325,28 @@ class Player:
         self._camera_channel = {c.name: CAMERA_CHANNEL0 + i for i, c in enumerate(session.cameras)}
         self._camera_last_ns = {}
         self.conversions = {}           # camera name -> PinholeConversion, made at its first frame
+        self.depth_views = self._select_depth_views()
+        first = CAMERA_CHANNEL0 + len(session.cameras)
+        self._view_channel = {v.name: first + 2 * i for i, v in enumerate(session.depth_views)}  # colour; depth + 1
+        self._view_by_topic = {}
+        for v in self.depth_views:
+            self._view_by_topic[v.depth_topic] = (v, "depth")
+            if v.color_topic:
+                self._view_by_topic[v.color_topic] = (v, "color")
+
+    def _select_depth_views(self):
+        want = self.options.depth_views
+        if want == "none":
+            return []
+        if want == "all":
+            return list(self.session.depth_views)
+        names = [n.strip() for n in want.split(",") if n.strip()]
+        known = {v.name: v for v in self.session.depth_views}
+        missing = [n for n in names if n not in known]
+        if missing:
+            raise ValueError(f"--depth-views: {', '.join(missing)} not in this bag (it has: "
+                             f"{', '.join(known) or 'no depth views'})")
+        return [known[n] for n in names]
 
     def _select_cameras(self):
         want = self.options.cameras
@@ -300,7 +365,7 @@ class Player:
     # ── what is played ───────────────────────────────────────────
 
     def topics(self):
-        o, wanted = self.options, [SCENE_COLOR, SCENE_DEPTH]
+        o, wanted = self.options, [self.session.scene_color, SCENE_DEPTH]
         if o.objects:
             wanted.append(TRACKED)
         if o.joints:
@@ -308,6 +373,7 @@ class Player:
         wanted += {"wrist": [WRIST_COLOR, WRIST_DEPTH], "segmentation": [RAW], "segmenter": [SEGMENTER_JPEG]}.get(
             self.overlay, [])
         wanted += [c.image_topic for c in self.cameras]
+        wanted += list(self._view_by_topic)
         return [t for t in wanted if t in self.session.topics]
 
     def warn(self, key, text):
@@ -383,7 +449,10 @@ class Player:
 
     def _first_colour(self, topic):
         """A camera's first colour frame is never dropped as late: objects and its depth wait for it."""
-        group = {SCENE_COLOR: "scene", WRIST_COLOR: "overlay"}.get(topic)
+        group = {self.session.scene_color: "scene", WRIST_COLOR: "overlay"}.get(topic)
+        if group is None:
+            view = self._view_by_topic.get(topic)
+            group = view[0].group if view and view[1] == "color" else None
         return group is not None and not self._colour_done(group)
 
     def _colour_done(self, group):
@@ -392,8 +461,19 @@ class Player:
 
     def dispatch(self, raw):
         t = raw.topic
-        if t == SCENE_COLOR:
-            image = self.session.reader.decode(raw)
+        if t == self.session.scene_color:
+            image = self.session.scene_image(self.session.reader.decode(raw))
+            if image is None:
+                if not can_decode_compressed():
+                    # Never can be: what waits for the colour goes without it.
+                    self._colour_unsendable.add("scene")
+                    self.warn("decode:scene", f"{t}: a frame could not be decoded (needs OpenCV or Pillow)")
+                else:
+                    self.warn("damaged:scene", f"{t}: a damaged frame was skipped")
+                return
+            if self.session.scene_size is None:
+                # The first frame was damaged: the first one that decodes gives the size.
+                self.session.scene_size = (image["width"], image["height"])
             if self.overlay == "segmentation":
                 self._remember_scene_frame(image)
                 if self._overlay_settled is False:
@@ -414,6 +494,8 @@ class Player:
             self._segmenter_jpeg(self.session.reader.decode(raw))
         elif t in self._camera_by_topic:
             self._other_camera(raw, self._camera_by_topic[t])
+        elif t in self._view_by_topic:
+            self._depth_view(raw, *self._view_by_topic[t])
         elif t == TRACKED:
             self._objects(self.session.reader.decode(raw, keep_data=False))
         elif t == JOINTS:
@@ -451,7 +533,7 @@ class Player:
                 self.warn(f"enc:{info_topic}", f"depth encoding {image['encoding']} is not sent (16UC1 mm only)")
                 return
             self.sinks.video(channel=CHANNELS[slot], kind="depth", stream_id=stream_id, group=GROUPS[group], width=w,
-                             height=h, data=packed(image, 2), fmt="16uc1", metadata=meta)
+                             height=h, data=packed_depth(image), fmt="16uc1", metadata=meta)
             if slot == "scene_depth":
                 self.stats.last_scene_depth_ns = image["header"]["stamp_ns"]
         else:
@@ -514,6 +596,54 @@ class Player:
                          data=image.tobytes(), fmt=fmt, metadata=meta)
         self._camera_last_ns[cam.name] = raw.timestamp_ns
         self.stats.count(cam.name)
+
+    # ── the predicted depth views ────────────────────────────────
+
+    def _depth_view(self, raw, view, role):
+        """One frame of a depth view: its colour, or its depth once that colour has gone out. Both carry the
+        view's own intrinsics (its depth/camera_info) and the pose of its frame (the camera_info's, since the
+        colour's header names base_link). The depth node publishes the two with the same stamp."""
+        msg = self.session.reader.decode(raw)
+        info = self.session.info[view.info_topic]
+        stamp = msg["header"]["stamp_ns"]
+        if role == "color":
+            image, fmt = decode_image(msg, view.color_compressed)
+            if image is None:
+                if view.color_compressed and can_decode_compressed():
+                    self.warn(f"damaged:{view.name}", f"{view.name}: {fmt}; a damaged frame was skipped")
+                else:
+                    self.warn(f"decode:{view.name}", f"{view.name}: {fmt}; its colour is not sent")
+                    self._colour_unsendable.add(view.group)
+                return
+            h, w = image.shape[:2]
+            data, kind = image.tobytes(), "color"
+        else:
+            if view.color_topic and not self._colour_done(view.group):
+                return  # its colour first, as for the scene camera
+            if msg["encoding"].lower() not in ("16uc1", "mono16"):
+                self.warn(f"enc:{view.name}", f"{view.name}: depth encoding {msg['encoding']} is not sent "
+                                              f"(16UC1 mm only)")
+                return
+            w, h, fmt = msg["width"], msg["height"], "16uc1"
+            data, kind = packed_depth(msg), "depth"
+        meta = {}
+        if (info["width"], info["height"]) == (w, h):
+            meta["intrinsics"] = intrinsics_of(info)
+        else:
+            self.warn(f"size:{view.name}:{role}", f"{view.info_topic} is {info['width']}x{info['height']} but the "
+                                                  f"{role} is {w}x{h}; sent without intrinsics")
+        frame = info["header"]["frame_id"]
+        try:
+            meta["transform"] = camera_extrinsic(self.session.tf, BASE_FRAME, frame, stamp)
+            meta["transform_space"] = "relative"
+        except LookupError as exc:
+            self.warn(f"tf:{frame}", f"no pose for {frame} in {BASE_FRAME} ({exc}); {view.name} goes without one")
+        channel = self._view_channel[view.name] + (1 if role == "depth" else 0)
+        self.sinks.video(channel=channel, kind=kind, stream_id=view.depth_stream_id if role == "depth" else
+                         view.color_stream_id, group=view.group, width=w, height=h, data=data, fmt=fmt, metadata=meta)
+        if role == "color":
+            self._colour_sent.add(view.group)
+        self.stats.count(f"{view.name}/{role}")
 
     # ── the overlay's segmentation ───────────────────────────────
 

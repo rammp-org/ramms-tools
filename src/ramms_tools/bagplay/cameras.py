@@ -338,6 +338,81 @@ def find_cameras(topics, exclude=()):
     return [found[n] for n in sorted(found)]
 
 
+@dataclass(frozen=True)
+class DepthView:
+    """A camera's predicted depth, as the fisheye depth node publishes it: ``<stem>/depth/image`` (16UC1 mm) with
+    ``<stem>/depth/camera_info``, a pinhole view of its own (``<stem>_depth_view``, not the fisheye's lens), and
+    the colour that view was rendered from, ``<stem>/view/compressed``, the same size. Sent as a camera of its own
+    (colour and depth in one group), so RammsUI can draw it as a 3D surface or points."""
+    name: str                  # fisheye_front_left_depth
+    depth_topic: str
+    info_topic: str
+    color_topic: str | None
+    color_compressed: bool
+
+    @property
+    def group(self):
+        return f"camera/{self.name}"
+
+    @property
+    def color_stream_id(self):
+        return f"camera/{self.name}/color"
+
+    @property
+    def depth_stream_id(self):
+        return f"camera/{self.name}/depth"
+
+
+def find_depth_views(topics, reserved=()):
+    """Every ``<stem>/depth/image`` Image topic with a ``<stem>/depth/camera_info``, as DepthView s by name. Its
+    colour is ``<stem>/view/compressed`` or ``<stem>/view``, when the bag has one.
+
+    A view is named after the last part of its stem (``/fisheye_depth/fisheye_front_left`` ->
+    ``fisheye_front_left_depth``); views whose last parts are the same take their whole stem instead
+    (``/left/camera`` and ``/right/camera`` -> ``left_camera_depth`` and ``right_camera_depth``). Should two
+    names still be the same (``/left/camera`` and ``/left_camera``), the later topic's gets ``_2`` (then
+    ``_3``...), in topic order, so no two views ever share a name, and with it their channels and stream ids.
+    ``reserved``: names already taken (the other cameras', from :func:`find_cameras`), numbered past the same way."""
+    found = []
+    for name, info in topics.items():
+        if not name.endswith("/depth/image") or info.type != "sensor_msgs/msg/Image" or not info.count:
+            continue
+        stem = name[: -len("/depth/image")]
+        info_topic = stem + "/depth/camera_info"
+        if info_topic not in topics:
+            continue
+        color, compressed = None, False
+        for topic in (stem + "/view/compressed", stem + "/view"):
+            t = topics.get(topic)
+            if t and t.count and t.type in IMAGE_TYPES:
+                color, compressed = topic, t.type.endswith("CompressedImage")
+                break
+        found.append((stem.strip("/").split("/"), name, info_topic, color, compressed))
+    found.sort(key=lambda f: f[1])
+    short = [parts[-1] for parts, *_ in found]
+    views, taken = [], set(reserved)
+    for parts, *rest in found:
+        base = ("_".join(parts) if short.count(parts[-1]) > 1 else parts[-1]) + "_depth"
+        name, n = base, 1
+        while name in taken:
+            n += 1
+            name = f"{base}_{n}"
+        taken.add(name)
+        views.append(DepthView(name, *rest))
+    return sorted(views, key=lambda v: v.name)
+
+
+def can_decode_compressed():
+    """Whether OpenCV or Pillow is there to decode compressed frames."""
+    for module in ("cv2", "PIL"):
+        try:
+            __import__(module)
+            return True
+        except ImportError:
+            pass
+    return False
+
+
 def decode_image(msg, compressed):
     """An Image / CompressedImage dict as (H x W x C uint8 array, fmt): fmt "bgr8", "rgb8" or "mono8".
 
@@ -357,7 +432,10 @@ def decode_image(msg, compressed):
         except ImportError:
             return None, "compressed images need OpenCV or Pillow (pip install 'ramms-tools[bag]')"
         import io
-        img = Image.open(io.BytesIO(msg["data"])).convert("RGB")
+        try:
+            img = Image.open(io.BytesIO(msg["data"])).convert("RGB")
+        except (OSError, ValueError) as exc:  # a damaged or cut-short frame: reported, as OpenCV's are
+            return None, f"could not decode a {msg.get('format', '')} frame ({exc})"
         return np.asarray(img), "rgb8"
     enc = msg["encoding"].lower()
     bpp = {"bgr8": 3, "rgb8": 3, "mono8": 1}.get(enc)

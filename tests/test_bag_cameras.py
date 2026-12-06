@@ -18,6 +18,7 @@ from ramms_tools.bagplay.cameras import (
     CameraModel,
     PinholeConversion,
     find_cameras,
+    find_depth_views,
     load_camera_mounts,
     wants_conversion,
 )
@@ -307,3 +308,196 @@ def test_camera_selection_and_rate(fisheye_bag):
     assert len(sinks.frames) == 5          # every other 30 fps frame
     with pytest.raises(ValueError, match="nope not in this bag"):
         play(bag, mounts, cameras="nope")
+
+
+# ── predicted depth views ────────────────────────────────────────────
+
+def test_find_depth_views():
+    def t(name, typ, n=5):
+        return name, TopicInfo(name, typ, n, 0, 0)
+    topics = dict([
+        t("/fisheye_depth/fisheye_front_left/depth/image", "sensor_msgs/msg/Image"),
+        t("/fisheye_depth/fisheye_front_left/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+        t("/fisheye_depth/fisheye_front_left/depth/compressed", "sensor_msgs/msg/CompressedImage"),
+        t("/fisheye_depth/fisheye_front_left/view/compressed", "sensor_msgs/msg/CompressedImage"),
+        t("/fisheye_depth/fisheye_rear_left/depth/image", "sensor_msgs/msg/Image"),
+        t("/fisheye_depth/fisheye_rear_left/depth/camera_info", "sensor_msgs/msg/CameraInfo"),   # no colour
+        t("/other/depth/image", "sensor_msgs/msg/Image"),                                         # no camera_info
+        t("/scene_camera/depth/image_rect_raw", "sensor_msgs/msg/Image"),
+        t("/scene_camera/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+    ])
+    views = find_depth_views(topics)
+    assert [(v.name, v.color_topic, v.color_compressed) for v in views] == [
+        ("fisheye_front_left_depth", "/fisheye_depth/fisheye_front_left/view/compressed", True),
+        ("fisheye_rear_left_depth", None, False)]
+    assert views[0].group == "camera/fisheye_front_left_depth"
+    assert views[0].depth_stream_id == "camera/fisheye_front_left_depth/depth"
+    # A depth view is not one of the other cameras, and neither is its rendered colour.
+    assert find_cameras(topics, exclude=()) == []
+
+
+def test_depth_views_with_the_same_last_name_take_their_whole_stem():
+    def t(name, typ, n=5):
+        return name, TopicInfo(name, typ, n, 0, 0)
+    topics = dict([
+        t("/left/camera/depth/image", "sensor_msgs/msg/Image"),
+        t("/left/camera/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+        t("/right/camera/depth/image", "sensor_msgs/msg/Image"),
+        t("/right/camera/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+        t("/fisheye_depth/fisheye_front_left/depth/image", "sensor_msgs/msg/Image"),
+        t("/fisheye_depth/fisheye_front_left/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+    ])
+    assert [v.name for v in find_depth_views(topics)] == [
+        "fisheye_front_left_depth", "left_camera_depth", "right_camera_depth"]
+    # A whole stem can still match another's: the later topic gets a number.
+    topics.update(dict([t("/left_camera/depth/image", "sensor_msgs/msg/Image"),
+                        t("/left_camera/depth/camera_info", "sensor_msgs/msg/CameraInfo")]))
+    views = {v.depth_topic: v.name for v in find_depth_views(topics)}
+    assert views["/left/camera/depth/image"] == "left_camera_depth"
+    assert views["/left_camera/depth/image"] == "left_camera_depth_2"
+    assert len(set(views.values())) == len(views)
+    # Nor a name one of the other cameras has: a camera /fe_depth/image_raw is "fe_depth".
+    topics = dict([t("/fe_depth/image_raw", "sensor_msgs/msg/Image"),
+                   t("/fe_depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+                   t("/fisheye_depth/fe/depth/image", "sensor_msgs/msg/Image"),
+                   t("/fisheye_depth/fe/depth/camera_info", "sensor_msgs/msg/CameraInfo")])
+    cameras = find_cameras(topics)
+    assert [c.name for c in cameras] == ["fe_depth"]
+    assert [v.name for v in find_depth_views(topics, reserved={c.name for c in cameras})] == ["fe_depth_2"]
+
+
+def test_big_endian_depth_is_sent_little_endian():
+    from ramms_tools.bagplay.player import packed_depth
+    pixels = np.array([[1500, 2], [3, 65000]], ">u2")
+    image = {"data": pixels.tobytes(), "width": 2, "height": 2, "step": 4, "is_bigendian": 1}
+    assert np.frombuffer(packed_depth(image), "<u2").tolist() == [1500, 2, 3, 65000]
+    little = {"data": pixels.astype("<u2").tobytes(), "width": 2, "height": 2, "step": 4, "is_bigendian": 0}
+    assert packed_depth(little) == little["data"]
+
+
+VIEW = {"width": 8, "height": 6, "k": [4.0, 0, 3.5, 0, 4.0, 2.5, 0, 0, 1], "distortion_model": "plumb_bob",
+        "d": [0.0] * 5}
+
+
+@pytest.fixture
+def depth_view_bag(tmp_path):
+    return make_depth_view_bag(tmp_path)
+
+
+def make_depth_view_bag(tmp_path, damaged_first_scene=False):
+    stem = "/fisheye_depth/fe"
+    topics = {f"{stem}/depth/image": "sensor_msgs/msg/Image", f"{stem}/depth/camera_info": "sensor_msgs/msg/CameraInfo",
+              f"{stem}/view/compressed": "sensor_msgs/msg/CompressedImage",
+              "/scene_camera/color/image_raw/compressed": "sensor_msgs/msg/CompressedImage",
+              "/scene_camera/color/camera_info": "sensor_msgs/msg/CameraInfo",
+              "/scene_camera/depth/image_rect_raw": "sensor_msgs/msg/Image",
+              "/scene_camera/depth/camera_info": "sensor_msgs/msg/CameraInfo",
+              "/tf_static": "tf2_msgs/msg/TFMessage"}
+    msgs = [("/tf_static", T0, encode("tf2_msgs/msg/TFMessage", {"transforms": [
+        {"header": hdr(T0, "base_link"), "child_frame_id": "fe_depth_view",
+         "transform": {"translation": {"x": 0.7, "y": 0.3, "z": 0.5},
+                       "rotation": {"x": -0.5, "y": 0.5, "z": -0.5, "w": 0.5}}},
+        {"header": hdr(T0, "base_link"), "child_frame_id": "scene_optical",
+         "transform": {"translation": {"x": 0.5, "y": 0.0, "z": 1.0},
+                       "rotation": {"x": -0.5, "y": 0.5, "z": -0.5, "w": 0.5}}}]}))]
+    depth = np.full((6, 8), 1500, "<u2").tobytes()
+    for i in range(3):           # ~3 Hz, colour and depth with the same stamp; the colour's header says base_link
+        ts = T0 + 1_000_000 + i * 333_333_333
+        msgs.append((f"{stem}/view/compressed", ts, encode("sensor_msgs/msg/CompressedImage",
+                                                           {"header": hdr(ts, "base_link"), "format": "jpeg",
+                                                            "data": jpeg(8, 6)})))
+        msgs.append((f"{stem}/depth/image", ts + 1000, encode("sensor_msgs/msg/Image", {
+            "header": hdr(ts, "fe_depth_view"), "height": 6, "width": 8, "encoding": "16UC1", "is_bigendian": 0,
+            "step": 16, "data": depth})))
+        msgs.append((f"{stem}/depth/camera_info", ts + 2000, encode("sensor_msgs/msg/CameraInfo",
+                                                                    info_msg(ts, "fe_depth_view", VIEW))))
+        msgs.append(("/scene_camera/color/camera_info", ts, encode("sensor_msgs/msg/CameraInfo",
+                                                                   info_msg(ts, "scene_optical", VIEW))))
+        scene_jpeg = b"\xff\xd8\xff\xe0 damaged" if damaged_first_scene and i == 0 else jpeg(8, 6)
+        msgs.append(("/scene_camera/color/image_raw/compressed", ts + 3000, encode(
+            "sensor_msgs/msg/CompressedImage", {"header": hdr(ts, "scene_optical"), "format": "jpeg",
+                                                "data": scene_jpeg})))
+        # The scene depth, stamped as its colour and recorded just after it: it waits for that colour.
+        msgs.append(("/scene_camera/depth/camera_info", ts, encode("sensor_msgs/msg/CameraInfo",
+                                                                   info_msg(ts, "scene_optical", VIEW))))
+        msgs.append(("/scene_camera/depth/image_rect_raw", ts + 4000, encode("sensor_msgs/msg/Image", {
+            "header": hdr(ts, "scene_optical"), "height": 6, "width": 8, "encoding": "16UC1", "is_bigendian": 0,
+            "step": 16, "data": depth})))
+    d = tmp_path / "fd_bag"
+    d.mkdir()
+    write_mcap(d / "fd_bag_0.mcap", topics, msgs)
+    return d
+
+
+def test_a_depth_view_is_sent_as_a_camera_of_its_own(depth_view_bag):
+    sinks, stats, _ = play(depth_view_bag, objects=False, joints=False)
+    by = {}
+    for f in sinks.frames:
+        by.setdefault(f["stream_id"], []).append(f)
+    color, depth = by["camera/fe_depth/color"], by["camera/fe_depth/depth"]
+    assert len(color) == 3 and len(depth) == 3
+    assert {f["group"] for f in color + depth} == {"camera/fe_depth"}
+    assert {f["channel"] for f in color} == {10} and {f["channel"] for f in depth} == {11}
+    assert depth[0]["kind"] == "depth" and depth[0]["fmt"] == "16uc1" and depth[0]["bytes"] == 8 * 6 * 2
+    for f in (color[0], depth[0]):
+        # Both take the view's own intrinsics and the pose of its frame, not the colour header's base_link.
+        assert f["metadata"]["intrinsics"] == {"fx": 4.0, "fy": 4.0, "cx": 3.5, "cy": 2.5}
+        assert f["metadata"]["transform"]["x"] == pytest.approx(70.0) and f["metadata"]["transform"]["z"] == pytest.approx(50.0)
+    # Each depth frame follows its colour.
+    order = [f["stream_id"] for f in sinks.frames if f["group"] == "camera/fe_depth"]
+    assert order == ["camera/fe_depth/color", "camera/fe_depth/depth"] * 3
+    assert stats.sent["fe_depth/depth"] == 3
+
+
+def test_a_compressed_scene_camera_is_the_scene_camera(depth_view_bag):
+    sinks, _, _ = play(depth_view_bag, objects=False, joints=False, depth_views="none")
+    scene = [f for f in sinks.frames if f["stream_id"] == "camera/scene/color"]
+    # bgr8 through OpenCV, rgb8 through the Pillow fallback.
+    assert len(scene) == 3 and scene[0]["fmt"] in ("bgr8", "rgb8") and (scene[0]["width"], scene[0]["height"]) == (8, 6)
+    assert scene[0]["metadata"]["intrinsics"]["fx"] == 4.0
+    assert not [f for f in sinks.frames if f["stream_id"].startswith("camera/scene_camera")]
+    # The scene depth goes too: on channel 1, in the scene group, each after its colour. With the compressed
+    # colour not taken for the scene camera, the depth waited for a colour that never came.
+    depth = [f for f in sinks.frames if f["stream_id"] == "camera/scene/depth"]
+    assert len(depth) == 3 and {f["channel"] for f in depth} == {1} and {f["group"] for f in depth} == {"camera/scene"}
+    order = [f["stream_id"] for f in sinks.frames if f["group"] == "camera/scene"]
+    assert order == ["camera/scene/color", "camera/scene/depth"] * 3
+
+
+def test_depth_view_selection(depth_view_bag):
+    with pytest.raises(ValueError, match="nope not in this bag"):
+        play(depth_view_bag, depth_views="nope")
+
+
+def test_a_depth_views_first_colour_is_never_dropped_as_late(depth_view_bag):
+    s = BagSession(depth_view_bag, log=lambda *_: None)
+    player = Player(s, RecordingSinks(), PlayOptions(rate=0.0), log=lambda *_: None)
+    view = s.depth_views[0]
+    assert player._first_colour(view.color_topic)
+    assert not player._first_colour(view.depth_topic)
+    player._colour_sent.add(view.group)
+    assert not player._first_colour(view.color_topic)
+
+
+def test_a_damaged_jpeg_is_reported_not_raised():
+    from ramms_tools.bagplay.cameras import can_decode_compressed, decode_image
+    if not can_decode_compressed():
+        pytest.skip("needs OpenCV or Pillow")
+    image, why = decode_image({"format": "jpeg", "data": b"\xff\xd8\xff\xe0 not really a jpeg"}, True)
+    assert image is None and "could not decode" in why
+
+
+def test_a_damaged_first_scene_frame_is_skipped_not_fatal(tmp_path):
+    bag = make_depth_view_bag(tmp_path, damaged_first_scene=True)
+    s = BagSession(bag, log=lambda *_: None)
+    assert s.scene_size is None  # the first frame gives no size
+    sinks = RecordingSinks()
+    player = Player(s, sinks, PlayOptions(rate=0.0, depth_views="none", objects=False, joints=False),
+                    log=lambda *_: None)
+    player.run()
+    # The two good frames go, each with its depth after it; the damaged one's depth waits, then goes after
+    # the next good colour or not at all, never before any colour.
+    order = [f["stream_id"] for f in sinks.frames if f["group"] == "camera/scene"]
+    assert order[0] == "camera/scene/color" and order.count("camera/scene/color") == 2
+    assert s.scene_size == (8, 6)
+    assert any("damaged" in w for w in player.stats.warnings)
