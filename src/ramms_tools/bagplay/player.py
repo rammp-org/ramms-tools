@@ -43,6 +43,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+import numpy as np
+
 from ramms_tools.ros_ue import (
     SightingTracker,
     TfBuffer,
@@ -149,6 +151,15 @@ def packed(image, bytes_per_pixel):
     if step == row:
         return bytes(data[:row * h])
     return b"".join(bytes(data[y * step:y * step + row]) for y in range(h))
+
+
+def packed_depth(image):
+    """A 16-bit depth Image's pixels as tightly packed little-endian rows, as RMSS reads them: a big-endian
+    image (is_bigendian) has each pixel's bytes swapped."""
+    data = packed(image, 2)
+    if image.get("is_bigendian"):
+        data = np.frombuffer(data, ">u2").astype("<u2").tobytes()
+    return data
 
 
 class BagSession:
@@ -438,6 +449,9 @@ class Player:
     def _first_colour(self, topic):
         """A camera's first colour frame is never dropped as late: objects and its depth wait for it."""
         group = {self.session.scene_color: "scene", WRIST_COLOR: "overlay"}.get(topic)
+        if group is None:
+            view = self._view_by_topic.get(topic)
+            group = view[0].group if view and view[1] == "color" else None
         return group is not None and not self._colour_done(group)
 
     def _colour_done(self, group):
@@ -511,7 +525,7 @@ class Player:
                 self.warn(f"enc:{info_topic}", f"depth encoding {image['encoding']} is not sent (16UC1 mm only)")
                 return
             self.sinks.video(channel=CHANNELS[slot], kind="depth", stream_id=stream_id, group=GROUPS[group], width=w,
-                             height=h, data=packed(image, 2), fmt="16uc1", metadata=meta)
+                             height=h, data=packed_depth(image), fmt="16uc1", metadata=meta)
             if slot == "scene_depth":
                 self.stats.last_scene_depth_ns = image["header"]["stamp_ns"]
         else:
@@ -600,7 +614,7 @@ class Player:
                                               f"(16UC1 mm only)")
                 return
             w, h, fmt = msg["width"], msg["height"], "16uc1"
-            data, kind = packed(msg, 2), "depth"
+            data, kind = packed_depth(msg), "depth"
         meta = {}
         if (info["width"], info["height"]) == (w, h):
             meta["intrinsics"] = intrinsics_of(info)

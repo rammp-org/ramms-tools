@@ -365,7 +365,12 @@ class DepthView:
 
 def find_depth_views(topics):
     """Every ``<stem>/depth/image`` Image topic with a ``<stem>/depth/camera_info``, as DepthView s by name. Its
-    colour is ``<stem>/view/compressed`` or ``<stem>/view``, when the bag has one."""
+    colour is ``<stem>/view/compressed`` or ``<stem>/view``, when the bag has one.
+
+    A view is named after the last part of its stem (``/fisheye_depth/fisheye_front_left`` ->
+    ``fisheye_front_left_depth``); views whose last parts are the same take their whole stem instead
+    (``/left/camera`` and ``/right/camera`` -> ``left_camera_depth`` and ``right_camera_depth``), so no
+    two share a name, and with it their channels and stream ids."""
     found = []
     for name, info in topics.items():
         if not name.endswith("/depth/image") or info.type != "sensor_msgs/msg/Image" or not info.count:
@@ -380,8 +385,11 @@ def find_depth_views(topics):
             if t and t.count and t.type in IMAGE_TYPES:
                 color, compressed = topic, t.type.endswith("CompressedImage")
                 break
-        found.append(DepthView(stem.strip("/").split("/")[-1] + "_depth", name, info_topic, color, compressed))
-    return sorted(found, key=lambda v: v.name)
+        found.append((stem.strip("/").split("/"), name, info_topic, color, compressed))
+    short = [parts[-1] for parts, *_ in found]
+    views = [DepthView(("_".join(parts) if short.count(parts[-1]) > 1 else parts[-1]) + "_depth", *rest)
+             for parts, *rest in found]
+    return sorted(views, key=lambda v: v.name)
 
 
 def decode_image(msg, compressed):

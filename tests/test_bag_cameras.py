@@ -336,6 +336,30 @@ def test_find_depth_views():
     assert find_cameras(topics, exclude=()) == []
 
 
+def test_depth_views_with_the_same_last_name_take_their_whole_stem():
+    def t(name, typ, n=5):
+        return name, TopicInfo(name, typ, n, 0, 0)
+    topics = dict([
+        t("/left/camera/depth/image", "sensor_msgs/msg/Image"),
+        t("/left/camera/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+        t("/right/camera/depth/image", "sensor_msgs/msg/Image"),
+        t("/right/camera/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+        t("/fisheye_depth/fisheye_front_left/depth/image", "sensor_msgs/msg/Image"),
+        t("/fisheye_depth/fisheye_front_left/depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+    ])
+    assert [v.name for v in find_depth_views(topics)] == [
+        "fisheye_front_left_depth", "left_camera_depth", "right_camera_depth"]
+
+
+def test_big_endian_depth_is_sent_little_endian():
+    from ramms_tools.bagplay.player import packed_depth
+    pixels = np.array([[1500, 2], [3, 65000]], ">u2")
+    image = {"data": pixels.tobytes(), "width": 2, "height": 2, "step": 4, "is_bigendian": 1}
+    assert np.frombuffer(packed_depth(image), "<u2").tolist() == [1500, 2, 3, 65000]
+    little = {"data": pixels.astype("<u2").tobytes(), "width": 2, "height": 2, "step": 4, "is_bigendian": 0}
+    assert packed_depth(little) == little["data"]
+
+
 VIEW = {"width": 8, "height": 6, "k": [4.0, 0, 3.5, 0, 4.0, 2.5, 0, 0, 1], "distortion_model": "plumb_bob",
         "d": [0.0] * 5}
 
@@ -400,7 +424,8 @@ def test_a_depth_view_is_sent_as_a_camera_of_its_own(depth_view_bag):
 def test_a_compressed_scene_camera_is_the_scene_camera(depth_view_bag):
     sinks, _, _ = play(depth_view_bag, objects=False, joints=False, depth_views="none")
     scene = [f for f in sinks.frames if f["stream_id"] == "camera/scene/color"]
-    assert len(scene) == 3 and scene[0]["fmt"] == "bgr8" and (scene[0]["width"], scene[0]["height"]) == (8, 6)
+    # bgr8 through OpenCV, rgb8 through the Pillow fallback.
+    assert len(scene) == 3 and scene[0]["fmt"] in ("bgr8", "rgb8") and (scene[0]["width"], scene[0]["height"]) == (8, 6)
     assert scene[0]["metadata"]["intrinsics"]["fx"] == 4.0
     assert not [f for f in sinks.frames if f["stream_id"].startswith("camera/scene_camera")]
 
@@ -408,3 +433,13 @@ def test_a_compressed_scene_camera_is_the_scene_camera(depth_view_bag):
 def test_depth_view_selection(depth_view_bag):
     with pytest.raises(ValueError, match="nope not in this bag"):
         play(depth_view_bag, depth_views="nope")
+
+
+def test_a_depth_views_first_colour_is_never_dropped_as_late(depth_view_bag):
+    s = BagSession(depth_view_bag, log=lambda *_: None)
+    player = Player(s, RecordingSinks(), PlayOptions(rate=0.0), log=lambda *_: None)
+    view = s.depth_views[0]
+    assert player._first_colour(view.color_topic)
+    assert not player._first_colour(view.depth_topic)
+    player._colour_sent.add(view.group)
+    assert not player._first_colour(view.color_topic)
