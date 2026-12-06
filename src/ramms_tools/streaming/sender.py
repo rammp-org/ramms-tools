@@ -323,9 +323,21 @@ class StreamSender:
                     raise RuntimeError("Not connected")
                 try:
                     q.put(kept, timeout=0.2)
-                    return
                 except queue.Full:
                     continue
+                if self._shutdown_event.is_set():
+                    # The worker stopped while this waited: it may have drained the queue before the put went
+                    # in, so take it back out (if it is still there) and fail, rather than report a send that
+                    # never happens and leave a task Queue.join() would wait on.
+                    with q.mutex:
+                        try:
+                            q.queue.remove(kept)
+                        except ValueError:
+                            kept = None
+                    if kept is not None:
+                        q.task_done()
+                    raise RuntimeError("Not connected")
+                return
 
         # Non-blocking mode — try to enqueue; if full, the oldest droppable message makes way
         q = self._send_queue

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import struct
 import sys
 import time
 from typing import Optional
@@ -29,6 +28,17 @@ logger = logging.getLogger("ramms-map")
 _PLY_TYPES = {"char": "i1", "int8": "i1", "uchar": "u1", "uint8": "u1", "short": "i2", "int16": "i2",
               "ushort": "u2", "uint16": "u2", "int": "i4", "int32": "i4", "uint": "u4", "uint32": "u4",
               "float": "f4", "float32": "f4", "double": "f8", "float64": "f8"}
+
+
+def _face_indices(row: dict) -> list:
+    """A PLY face's vertex indices: its ``vertex_indices`` (or ``vertex_index``) list, whatever other lists
+    (texture coordinates, say) come before it; else its only list."""
+    for name in ("vertex_indices", "vertex_index"):
+        if name in row:
+            return row[name]
+    if len(row) == 1:
+        return next(iter(row.values()))
+    raise ValueError(f"a face has lists {sorted(row)} and none is vertex_indices")
 
 
 def read_ply(path: str):
@@ -74,16 +84,16 @@ def read_ply(path: str):
                 pos += k * el["count"]
             else:
                 for _ in range(el["count"]):
-                    row = []
+                    row = {}
                     for name, kind, ctype, itype in el["props"]:
                         if kind == "list":
                             c = int(tokens[pos]); pos += 1
                             conv = int if np.dtype(itype).kind in "iu" else float
-                            row.append([conv(t) for t in tokens[pos:pos + c]]); pos += c
+                            row[name] = [conv(t) for t in tokens[pos:pos + c]]; pos += c
                         else:
                             pos += 1
                     if el["name"] == "face":
-                        faces.append(row[0])
+                        faces.append(_face_indices(row))
     else:
         mv = memoryview(data)
         pos = 0
@@ -96,15 +106,15 @@ def read_ply(path: str):
                     verts = np.stack([arr[name].astype(np.float64) for name, _, _, _ in el["props"]], axis=1)
                 continue
             for _ in range(el["count"]):
-                row = []
+                row = {}
                 for name, kind, ctype, itype in el["props"]:
                     if kind == "list":
                         c = int(np.frombuffer(mv, "<" + ctype, 1, pos)[0]); pos += np.dtype(ctype).itemsize
-                        row.append(np.frombuffer(mv, "<" + itype, c, pos).tolist()); pos += c * np.dtype(itype).itemsize
+                        row[name] = np.frombuffer(mv, "<" + itype, c, pos).tolist(); pos += c * np.dtype(itype).itemsize
                     else:
                         pos += np.dtype(kind).itemsize
                 if el["name"] == "face":
-                    faces.append(row[0])
+                    faces.append(_face_indices(row))
     vel = next(el for el in elements if el["name"] == "vertex")
     names = [p[0] for p in vel["props"]]
     col = lambda n: verts[:, names.index(n)]
@@ -215,7 +225,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     def common(p, mesh=True):
         if mesh:
             p.add_argument("mesh", help="the mesh, as PLY (ascii or binary little-endian)")
-            p.add_argument("--block-size", type=float, default=0.4, help="block edge in metres (nvblox: 8 voxels)")
+            p.add_argument("--block-size", type=_positive, default=0.4, help="block edge in metres (nvblox: 8 voxels)")
         p.add_argument("--max-kb", type=int, default=256, help="largest message, in kB")
 
     def connection(p):

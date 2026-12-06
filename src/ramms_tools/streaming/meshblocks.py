@@ -279,6 +279,8 @@ def split_mesh(positions: np.ndarray, triangles: np.ndarray, block_size: float,
     Triangles too big for a block's range (an edge over half a block) are split first
     (:func:`subdivide_long_edges`), so packing never clips a vertex.
     """
+    if not np.isfinite(block_size) or block_size <= 0:
+        raise ValueError(f"block_size must be a number above 0, not {block_size}")
     p = np.asarray(positions, np.float32)
     tri = np.asarray(triangles, np.int64).reshape(-1, 3)
     if normals is None:

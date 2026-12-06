@@ -203,10 +203,57 @@ def test_ascii_ply_reads_float_lists(tmp_path):
 
     path = tmp_path / "tri.ply"
     path.write_text("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
-                    "element face 1\nproperty list uchar int vertex_indices\nproperty list uchar float texcoord\n"
-                    "end_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2 6 0 0 1 0 0.5 0.5\n")
+                    "element face 1\nproperty list uchar float texcoord\nproperty list uchar int vertex_indices\n"
+                    "end_header\n0 0 0\n1 0 0\n0 1 0\n6 0 0 1 0 0.5 0.5 3 0 1 2\n")
     positions, tris, colors, normals = map_cli.read_ply(str(path))
+    # The texture coordinates come first: the indices are found by name.
     assert positions.shape == (3, 3) and tris.tolist() == [[0, 1, 2]]
+
+
+def test_binary_ply_finds_the_indices_by_name(tmp_path):
+    import struct
+
+    from ramms_tools.scripts import map_cli
+
+    path = tmp_path / "tri.ply"
+    header = ("ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\n"
+              "property float z\nelement face 1\nproperty list uchar float texcoord\n"
+              "property list uchar int vertex_indices\nend_header\n").encode()
+    body = struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)
+    body += struct.pack("<B6f", 6, 0, 0, 1, 0, 0.5, 0.5) + struct.pack("<B3i", 3, 0, 1, 2)
+    path.write_bytes(header + body)
+    positions, tris, colors, normals = map_cli.read_ply(str(path))
+    assert tris.tolist() == [[0, 1, 2]]
+
+
+@pytest.mark.parametrize("size", [0.0, -0.4, float("nan"), float("inf")])
+def test_split_mesh_refuses_a_block_size_not_above_zero(size):
+    p = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
+    with pytest.raises(ValueError):
+        mb.split_mesh(p, np.array([[0, 1, 2]]), size)
+
+
+def test_map_data_put_as_the_worker_stops_is_taken_back():
+    # The worker stops (and drains) while a map send waits for room; the put then succeeds into a queue nobody
+    # reads. The send must fail and leave no task behind for Queue.join().
+    import queue
+
+    sender = StreamSender(queue_size=1)
+    sender._sock = object()  # "connected"
+    q = sender._send_queue = queue.Queue(maxsize=1)
+    q.put_nowait("stuck")
+    real_put = q.put
+
+    def put_as_the_worker_stops(item, block=True, timeout=None):
+        sender._shutdown_event.set()  # the worker fails...
+        q.get_nowait()                # ...and drains
+        q.task_done()
+        real_put(item, block, timeout)
+
+    q.put = put_as_the_worker_stops
+    with pytest.raises(RuntimeError):
+        sender.send_mesh_blocks(200, [mb.MeshBlock.removal((1, 2, 3))], BLOCK)
+    assert q.unfinished_tasks == 0 and q.empty()
 
 
 @pytest.mark.parametrize("speed", ["0", "-1", "nan", "inf"])
