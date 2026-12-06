@@ -138,8 +138,10 @@ class StreamSender:
     # ── Connection ────────────────────────────────────────────────────
 
     def connect(self, timeout: float = 5.0, send_timeout: Optional[float] = None) -> None:
-        """Connect within ``timeout`` seconds. ``send_timeout``: a send that makes no progress for that long
-        fails (``OSError``) instead of blocking for as long as the receiver stalls; ``None`` waits."""
+        """Connect within ``timeout`` seconds. ``send_timeout``: a message that takes longer than that to send,
+        all of it (Python's ``sendall`` timeout covers the whole call, not each write), fails (``OSError``)
+        instead of blocking for as long as the receiver stalls; ``None`` waits. Allow for the largest message
+        at the slowest link it must work over."""
         if self._sock is not None:
             raise RuntimeError("Already connected")
         self._closing = False
