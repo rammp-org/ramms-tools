@@ -285,7 +285,7 @@ class BagSession:
                                         end_ns=stamp_ns + 1_000_000_000):
             m = self.reader.decode(raw)
             if abs(m["header"]["stamp_ns"] - stamp_ns) <= tolerance_ns:
-                return np.frombuffer(packed(m, 2), "<u2").reshape(m["height"], m["width"])
+                return np.frombuffer(packed_depth(m), "<u2").reshape(m["height"], m["width"])
         return None
 
     def close(self):

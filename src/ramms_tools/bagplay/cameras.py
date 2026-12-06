@@ -421,7 +421,10 @@ def decode_image(msg, compressed):
         except ImportError:
             return None, "compressed images need OpenCV or Pillow (pip install 'ramms-tools[bag]')"
         import io
-        img = Image.open(io.BytesIO(msg["data"])).convert("RGB")
+        try:
+            img = Image.open(io.BytesIO(msg["data"])).convert("RGB")
+        except (OSError, ValueError) as exc:  # a damaged or cut-short frame: reported, as OpenCV's are
+            return None, f"could not decode a {msg.get('format', '')} frame ({exc})"
         return np.asarray(img), "rgb8"
     enc = msg["encoding"].lower()
     bpp = {"bgr8": 3, "rgb8": 3, "mono8": 1}.get(enc)

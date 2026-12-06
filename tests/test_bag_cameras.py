@@ -472,3 +472,9 @@ def test_a_depth_views_first_colour_is_never_dropped_as_late(depth_view_bag):
     assert not player._first_colour(view.depth_topic)
     player._colour_sent.add(view.group)
     assert not player._first_colour(view.color_topic)
+
+
+def test_a_damaged_jpeg_is_reported_not_raised():
+    from ramms_tools.bagplay.cameras import decode_image
+    image, why = decode_image({"format": "jpeg", "data": b"\xff\xd8\xff\xe0 not really a jpeg"}, True)
+    assert image is None and "could not decode" in why
