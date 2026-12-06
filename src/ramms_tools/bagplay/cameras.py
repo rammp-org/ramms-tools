@@ -369,8 +369,9 @@ def find_depth_views(topics):
 
     A view is named after the last part of its stem (``/fisheye_depth/fisheye_front_left`` ->
     ``fisheye_front_left_depth``); views whose last parts are the same take their whole stem instead
-    (``/left/camera`` and ``/right/camera`` -> ``left_camera_depth`` and ``right_camera_depth``), so no
-    two share a name, and with it their channels and stream ids."""
+    (``/left/camera`` and ``/right/camera`` -> ``left_camera_depth`` and ``right_camera_depth``). Should two
+    names still be the same (``/left/camera`` and ``/left_camera``), the later topic's gets ``_2`` (then
+    ``_3``...), in topic order, so no two views ever share a name, and with it their channels and stream ids."""
     found = []
     for name, info in topics.items():
         if not name.endswith("/depth/image") or info.type != "sensor_msgs/msg/Image" or not info.count:
@@ -386,9 +387,17 @@ def find_depth_views(topics):
                 color, compressed = topic, t.type.endswith("CompressedImage")
                 break
         found.append((stem.strip("/").split("/"), name, info_topic, color, compressed))
+    found.sort(key=lambda f: f[1])
     short = [parts[-1] for parts, *_ in found]
-    views = [DepthView(("_".join(parts) if short.count(parts[-1]) > 1 else parts[-1]) + "_depth", *rest)
-             for parts, *rest in found]
+    views, taken = [], set()
+    for parts, *rest in found:
+        base = ("_".join(parts) if short.count(parts[-1]) > 1 else parts[-1]) + "_depth"
+        name, n = base, 1
+        while name in taken:
+            n += 1
+            name = f"{base}_{n}"
+        taken.add(name)
+        views.append(DepthView(name, *rest))
     return sorted(views, key=lambda v: v.name)
 
 

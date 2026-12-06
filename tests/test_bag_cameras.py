@@ -349,6 +349,13 @@ def test_depth_views_with_the_same_last_name_take_their_whole_stem():
     ])
     assert [v.name for v in find_depth_views(topics)] == [
         "fisheye_front_left_depth", "left_camera_depth", "right_camera_depth"]
+    # A whole stem can still match another's: the later topic gets a number.
+    topics.update(dict([t("/left_camera/depth/image", "sensor_msgs/msg/Image"),
+                        t("/left_camera/depth/camera_info", "sensor_msgs/msg/CameraInfo")]))
+    views = {v.depth_topic: v.name for v in find_depth_views(topics)}
+    assert views["/left/camera/depth/image"] == "left_camera_depth"
+    assert views["/left_camera/depth/image"] == "left_camera_depth_2"
+    assert len(set(views.values())) == len(views)
 
 
 def test_big_endian_depth_is_sent_little_endian():
@@ -371,6 +378,8 @@ def depth_view_bag(tmp_path):
               f"{stem}/view/compressed": "sensor_msgs/msg/CompressedImage",
               "/scene_camera/color/image_raw/compressed": "sensor_msgs/msg/CompressedImage",
               "/scene_camera/color/camera_info": "sensor_msgs/msg/CameraInfo",
+              "/scene_camera/depth/image_rect_raw": "sensor_msgs/msg/Image",
+              "/scene_camera/depth/camera_info": "sensor_msgs/msg/CameraInfo",
               "/tf_static": "tf2_msgs/msg/TFMessage"}
     msgs = [("/tf_static", T0, encode("tf2_msgs/msg/TFMessage", {"transforms": [
         {"header": hdr(T0, "base_link"), "child_frame_id": "fe_depth_view",
@@ -395,6 +404,12 @@ def depth_view_bag(tmp_path):
         msgs.append(("/scene_camera/color/image_raw/compressed", ts + 3000, encode(
             "sensor_msgs/msg/CompressedImage", {"header": hdr(ts, "scene_optical"), "format": "jpeg",
                                                 "data": jpeg(8, 6)})))
+        # The scene depth, stamped as its colour and recorded just after it: it waits for that colour.
+        msgs.append(("/scene_camera/depth/camera_info", ts, encode("sensor_msgs/msg/CameraInfo",
+                                                                   info_msg(ts, "scene_optical", VIEW))))
+        msgs.append(("/scene_camera/depth/image_rect_raw", ts + 4000, encode("sensor_msgs/msg/Image", {
+            "header": hdr(ts, "scene_optical"), "height": 6, "width": 8, "encoding": "16UC1", "is_bigendian": 0,
+            "step": 16, "data": depth})))
     d = tmp_path / "fd_bag"
     d.mkdir()
     write_mcap(d / "fd_bag_0.mcap", topics, msgs)
@@ -428,6 +443,12 @@ def test_a_compressed_scene_camera_is_the_scene_camera(depth_view_bag):
     assert len(scene) == 3 and scene[0]["fmt"] in ("bgr8", "rgb8") and (scene[0]["width"], scene[0]["height"]) == (8, 6)
     assert scene[0]["metadata"]["intrinsics"]["fx"] == 4.0
     assert not [f for f in sinks.frames if f["stream_id"].startswith("camera/scene_camera")]
+    # The scene depth goes too: on channel 1, in the scene group, each after its colour. With the compressed
+    # colour not taken for the scene camera, the depth waited for a colour that never came.
+    depth = [f for f in sinks.frames if f["stream_id"] == "camera/scene/depth"]
+    assert len(depth) == 3 and {f["channel"] for f in depth} == {1} and {f["group"] for f in depth} == {"camera/scene"}
+    order = [f["stream_id"] for f in sinks.frames if f["group"] == "camera/scene"]
+    assert order == ["camera/scene/color", "camera/scene/depth"] * 3
 
 
 def test_depth_view_selection(depth_view_bag):
