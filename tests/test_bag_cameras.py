@@ -356,6 +356,14 @@ def test_depth_views_with_the_same_last_name_take_their_whole_stem():
     assert views["/left/camera/depth/image"] == "left_camera_depth"
     assert views["/left_camera/depth/image"] == "left_camera_depth_2"
     assert len(set(views.values())) == len(views)
+    # Nor a name one of the other cameras has: a camera /fe_depth/image_raw is "fe_depth".
+    topics = dict([t("/fe_depth/image_raw", "sensor_msgs/msg/Image"),
+                   t("/fe_depth/camera_info", "sensor_msgs/msg/CameraInfo"),
+                   t("/fisheye_depth/fe/depth/image", "sensor_msgs/msg/Image"),
+                   t("/fisheye_depth/fe/depth/camera_info", "sensor_msgs/msg/CameraInfo")])
+    cameras = find_cameras(topics)
+    assert [c.name for c in cameras] == ["fe_depth"]
+    assert [v.name for v in find_depth_views(topics, reserved={c.name for c in cameras})] == ["fe_depth_2"]
 
 
 def test_big_endian_depth_is_sent_little_endian():

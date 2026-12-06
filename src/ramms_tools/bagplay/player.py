@@ -191,7 +191,7 @@ class BagSession:
             self.scene_color, self.scene_compressed = SCENE_COLOR + "/compressed", True
         self.cameras = find_cameras(self.topics, exclude=(SCENE_COLOR, SCENE_COLOR + "/compressed", SCENE_DEPTH,
                                                           WRIST_COLOR, WRIST_DEPTH, SEGMENTER_JPEG))
-        self.depth_views = find_depth_views(self.topics)
+        self.depth_views = find_depth_views(self.topics, reserved={c.name for c in self.cameras})
         self.camera_models = {}
         for cam in self.cameras:
             info = self.reader.first(cam.info_topic)
