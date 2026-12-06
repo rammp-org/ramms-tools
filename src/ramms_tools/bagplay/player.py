@@ -55,6 +55,7 @@ from ramms_tools.ros_ue import (
 from ramms_tools.bagplay.cameras import (
     CameraModel,
     PinholeConversion,
+    can_decode_compressed,
     decode_image,
     find_cameras,
     find_depth_views,
@@ -463,9 +464,16 @@ class Player:
         if t == self.session.scene_color:
             image = self.session.scene_image(self.session.reader.decode(raw))
             if image is None:
-                self._colour_unsendable.add("scene")
-                self.warn("decode:scene", f"{t}: a frame could not be decoded (needs OpenCV or Pillow)")
+                if not can_decode_compressed():
+                    # Never can be: what waits for the colour goes without it.
+                    self._colour_unsendable.add("scene")
+                    self.warn("decode:scene", f"{t}: a frame could not be decoded (needs OpenCV or Pillow)")
+                else:
+                    self.warn("damaged:scene", f"{t}: a damaged frame was skipped")
                 return
+            if self.session.scene_size is None:
+                # The first frame was damaged: the first one that decodes gives the size.
+                self.session.scene_size = (image["width"], image["height"])
             if self.overlay == "segmentation":
                 self._remember_scene_frame(image)
                 if self._overlay_settled is False:
@@ -601,8 +609,11 @@ class Player:
         if role == "color":
             image, fmt = decode_image(msg, view.color_compressed)
             if image is None:
-                self.warn(f"decode:{view.name}", f"{view.name}: {fmt}; its colour is not sent")
-                self._colour_unsendable.add(view.group)
+                if view.color_compressed and can_decode_compressed():
+                    self.warn(f"damaged:{view.name}", f"{view.name}: {fmt}; a damaged frame was skipped")
+                else:
+                    self.warn(f"decode:{view.name}", f"{view.name}: {fmt}; its colour is not sent")
+                    self._colour_unsendable.add(view.group)
                 return
             h, w = image.shape[:2]
             data, kind = image.tobytes(), "color"

@@ -381,6 +381,10 @@ VIEW = {"width": 8, "height": 6, "k": [4.0, 0, 3.5, 0, 4.0, 2.5, 0, 0, 1], "dist
 
 @pytest.fixture
 def depth_view_bag(tmp_path):
+    return make_depth_view_bag(tmp_path)
+
+
+def make_depth_view_bag(tmp_path, damaged_first_scene=False):
     stem = "/fisheye_depth/fe"
     topics = {f"{stem}/depth/image": "sensor_msgs/msg/Image", f"{stem}/depth/camera_info": "sensor_msgs/msg/CameraInfo",
               f"{stem}/view/compressed": "sensor_msgs/msg/CompressedImage",
@@ -409,9 +413,10 @@ def depth_view_bag(tmp_path):
                                                                     info_msg(ts, "fe_depth_view", VIEW))))
         msgs.append(("/scene_camera/color/camera_info", ts, encode("sensor_msgs/msg/CameraInfo",
                                                                    info_msg(ts, "scene_optical", VIEW))))
+        scene_jpeg = b"\xff\xd8\xff\xe0 damaged" if damaged_first_scene and i == 0 else jpeg(8, 6)
         msgs.append(("/scene_camera/color/image_raw/compressed", ts + 3000, encode(
             "sensor_msgs/msg/CompressedImage", {"header": hdr(ts, "scene_optical"), "format": "jpeg",
-                                                "data": jpeg(8, 6)})))
+                                                "data": scene_jpeg})))
         # The scene depth, stamped as its colour and recorded just after it: it waits for that colour.
         msgs.append(("/scene_camera/depth/camera_info", ts, encode("sensor_msgs/msg/CameraInfo",
                                                                    info_msg(ts, "scene_optical", VIEW))))
@@ -478,3 +483,19 @@ def test_a_damaged_jpeg_is_reported_not_raised():
     from ramms_tools.bagplay.cameras import decode_image
     image, why = decode_image({"format": "jpeg", "data": b"\xff\xd8\xff\xe0 not really a jpeg"}, True)
     assert image is None and "could not decode" in why
+
+
+def test_a_damaged_first_scene_frame_is_skipped_not_fatal(tmp_path):
+    bag = make_depth_view_bag(tmp_path, damaged_first_scene=True)
+    s = BagSession(bag, log=lambda *_: None)
+    assert s.scene_size is None  # the first frame gives no size
+    sinks = RecordingSinks()
+    player = Player(s, sinks, PlayOptions(rate=0.0, depth_views="none", objects=False, joints=False),
+                    log=lambda *_: None)
+    player.run()
+    # The two good frames go, each with its depth after it; the damaged one's depth waits, then goes after
+    # the next good colour or not at all, never before any colour.
+    order = [f["stream_id"] for f in sinks.frames if f["group"] == "camera/scene"]
+    assert order[0] == "camera/scene/color" and order.count("camera/scene/color") == 2
+    assert s.scene_size == (8, 6)
+    assert any("damaged" in w for w in player.stats.warnings)

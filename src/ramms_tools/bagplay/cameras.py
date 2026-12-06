@@ -402,6 +402,17 @@ def find_depth_views(topics, reserved=()):
     return sorted(views, key=lambda v: v.name)
 
 
+def can_decode_compressed():
+    """Whether OpenCV or Pillow is there to decode compressed frames."""
+    for module in ("cv2", "PIL"):
+        try:
+            __import__(module)
+            return True
+        except ImportError:
+            pass
+    return False
+
+
 def decode_image(msg, compressed):
     """An Image / CompressedImage dict as (H x W x C uint8 array, fmt): fmt "bgr8", "rgb8" or "mono8".
 
