@@ -14,6 +14,7 @@ from ramms_tools.streaming.protocol import (
 )
 from ramms_tools.streaming.client import StreamClient, ChannelStats
 from ramms_tools.streaming.sender import StreamSender
+from ramms_tools.streaming.meshblocks import MeshBlock
 from ramms_tools.streaming.compression import (
     has_jpeg,
     has_lz4,
@@ -32,6 +33,7 @@ __all__ = [
     "StreamClient",
     "ChannelStats",
     "StreamSender",
+    "MeshBlock",
     "has_jpeg",
     "has_lz4",
     "can_decompress",

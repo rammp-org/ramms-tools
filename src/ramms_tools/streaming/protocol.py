@@ -47,6 +47,7 @@ class MessageType(IntEnum):
     FRAME_MOTION  = 0x04
     POINT_CLOUD   = 0x05
     OCTO_MAP      = 0x06
+    MESH_BLOCKS   = 0x07  # a map's surface, block by block: see meshblocks.py
     IMAGE_DATA    = 0x10
     FRAME_DATA    = 0x11
     METADATA_ONLY = 0xF0

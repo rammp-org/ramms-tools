@@ -83,6 +83,18 @@ from .protocol import (
 logger = logging.getLogger(__name__)
 
 
+class _Kept:
+    """A queued message that must not be evicted to make room (``droppable=False``)."""
+
+    __slots__ = ("msg",)
+
+    def __init__(self, msg: StreamMessage) -> None:
+        self.msg = msg
+
+    def serialize(self) -> bytes:
+        return self.msg.serialize()
+
+
 class StreamSender:
     """TCP client that sends data TO the RMSS streaming server (external → UE).
 
@@ -125,14 +137,18 @@ class StreamSender:
 
     # ── Connection ────────────────────────────────────────────────────
 
-    def connect(self, timeout: float = 5.0) -> None:
+    def connect(self, timeout: float = 5.0, send_timeout: Optional[float] = None) -> None:
+        """Connect within ``timeout`` seconds. ``send_timeout``: a message that takes longer than that to send,
+        all of it (Python's ``sendall`` timeout covers the whole call, not each write), fails (``OSError``)
+        instead of blocking for as long as the receiver stalls; ``None`` waits. Allow for the largest message
+        at the slowest link it must work over."""
         if self._sock is not None:
             raise RuntimeError("Already connected")
         self._closing = False
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(timeout)
         sock.connect((self.host, self.port))
-        sock.settimeout(None)
+        sock.settimeout(send_timeout)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
         self._sock = sock
         logger.info("StreamSender connected to %s:%d", self.host, self.port)
@@ -277,8 +293,13 @@ class StreamSender:
             else:
                 q.task_done()
 
-    def _send_msg(self, msg: StreamMessage) -> None:
-        """Enqueue a message (non-blocking) or send synchronously if queue_size=0."""
+    def _send_msg(self, msg: StreamMessage, droppable: bool = True) -> None:
+        """Enqueue a message (non-blocking) or send synchronously if queue_size=0.
+
+        ``droppable=False`` (map data) waits for room in the queue instead of evicting the
+        oldest message. A frame sent later on a full queue can still evict it, so send map data
+        from a sender of its own, as the bridge does, or with ``queue_size=0``.
+        """
         if self._closing:
             raise RuntimeError("Sender is closing")
         if self._sock is None:
@@ -293,26 +314,49 @@ class StreamSender:
                 sock.sendall(msg.serialize())
             return
 
-        # Non-blocking mode — try to enqueue, evict oldest if full
+        if not droppable:
+            # Wait for room, but not on a worker that has stopped after a send error: nothing would
+            # ever make room, and the caller would hang instead of seeing the disconnect. Marked so
+            # that a droppable message never evicts it (see below).
+            kept = _Kept(msg)
+            while True:
+                q = self._send_queue
+                if q is None or self._sock is None or self._shutdown_event.is_set():
+                    raise RuntimeError("Not connected")
+                try:
+                    q.put(kept, timeout=0.2)
+                except queue.Full:
+                    continue
+                if self._shutdown_event.is_set():
+                    # The worker stopped while this waited: it may have drained the queue before the put went
+                    # in, so take it back out (if it is still there) and fail, rather than report a send that
+                    # never happens and leave a task Queue.join() would wait on.
+                    with q.mutex:
+                        try:
+                            q.queue.remove(kept)
+                        except ValueError:
+                            kept = None
+                    if kept is not None:
+                        q.task_done()
+                    raise RuntimeError("Not connected")
+                return
+
+        # Non-blocking mode — try to enqueue; if full, the oldest droppable message makes way
+        q = self._send_queue
         try:
-            self._send_queue.put_nowait(msg)
+            q.put_nowait(msg)
         except queue.Full:
-            # Evict the oldest item and retry.  Call task_done() for the
-            # evicted item so the unfinished_tasks counter stays consistent
-            # (required for Queue.join()-based flushing).
-            try:
-                self._send_queue.get_nowait()
-                self._send_queue.task_done()
-            except queue.Empty:
-                pass
+            # Swap the oldest droppable message for this one in place, so unfinished_tasks (which
+            # Queue.join()-based flushing relies on) is unchanged. Messages sent with
+            # droppable=False are never evicted: with none droppable queued, this one is dropped.
+            with q.mutex:
+                for i, item in enumerate(q.queue):
+                    if not isinstance(item, _Kept):
+                        del q.queue[i]
+                        q.queue.append(msg)
+                        break
             with self._drop_lock:
                 self.dropped_frames += 1
-            try:
-                self._send_queue.put_nowait(msg)
-            except queue.Full:
-                # Queue still full (shouldn't happen after eviction), drop silently
-                with self._drop_lock:
-                    self.dropped_frames += 1
 
     def send_image(
         self,
@@ -636,6 +680,72 @@ class StreamSender:
             meta["MaterialScalarParameters"] = material_params
         msg.set_metadata_string(json.dumps(meta))
         msg.payload = data if isinstance(data, bytes) else bytes(data)
+        self._send_msg(msg)
+
+    def send_mesh_blocks(
+        self,
+        channel: int,
+        blocks,
+        block_size: float,
+        *,
+        frame: str = "odom",
+        voxel_size: Optional[float] = None,
+        epoch: int = 0,
+        clear: bool = False,
+        layer: str = "mesh",
+        source: Optional[str] = None,
+        max_bytes: int = 256 * 1024,
+        timestamp_us: Optional[int] = None,
+    ) -> int:
+        """Send map blocks as MESH_BLOCKS (0x07) messages of at most ``max_bytes`` each.
+
+        ``blocks`` are :class:`ramms_tools.streaming.meshblocks.MeshBlock` (a block with no
+        vertices removes that block). ``clear`` goes on the first message only. Map messages are
+        never dropped by this sender's queue (see ``_send_msg``). Returns the messages sent; with
+        no blocks and ``clear``, one empty message still carries the clear.
+        """
+        from ramms_tools.streaming import meshblocks as mb
+
+        parts = list(mb.iter_parts(list(blocks), max_bytes)) or ([[]] if clear else [])
+        stamp = timestamp_us if timestamp_us is not None else StreamHeader.now_timestamp()
+        for i, part in enumerate(parts):
+            msg = StreamMessage()
+            msg.header.message_type = MessageType.MESH_BLOCKS
+            msg.header.channel_id = channel
+            msg.header.sequence_num = self._next_seq(channel)
+            msg.header.timestamp = stamp
+            meta = mb.mesh_metadata(block_size, len(part), frame=frame, voxel_size=voxel_size, epoch=epoch,
+                                    clear=clear and i == 0, layer=layer, source=source, part=i + 1, parts=len(parts))
+            msg.set_metadata_string(json.dumps(meta))
+            msg.payload = mb.pack_blocks(part, block_size)
+            self._send_msg(msg, droppable=False)
+        return len(parts)
+
+    def send_pose(
+        self,
+        channel: int,
+        position,
+        orientation,
+        *,
+        frame: str = "odom",
+        child_frame: str = "base_link",
+        layer: str = "mesh",
+        timestamp_us: Optional[int] = None,
+    ) -> None:
+        """Send the chair's pose in the map's frame (a METADATA_ONLY message on the map's channel).
+
+        ``position`` in metres, ``orientation`` a quaternion (x, y, z, w), ROS convention. A pose
+        is superseded by the next, so it may be dropped like a frame.
+        """
+        from ramms_tools.streaming import meshblocks as mb
+
+        msg = StreamMessage()
+        msg.header.message_type = MessageType.METADATA_ONLY
+        msg.header.channel_id = channel
+        msg.header.sequence_num = self._next_seq(channel)
+        msg.header.timestamp = timestamp_us if timestamp_us is not None else StreamHeader.now_timestamp()
+        msg.set_metadata_string(json.dumps(mb.pose_metadata(position, orientation, frame=frame,
+                                                            child_frame=child_frame, layer=layer)))
         self._send_msg(msg)
 
     def send_mask(
