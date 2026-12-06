@@ -480,7 +480,9 @@ def test_a_depth_views_first_colour_is_never_dropped_as_late(depth_view_bag):
 
 
 def test_a_damaged_jpeg_is_reported_not_raised():
-    from ramms_tools.bagplay.cameras import decode_image
+    from ramms_tools.bagplay.cameras import can_decode_compressed, decode_image
+    if not can_decode_compressed():
+        pytest.skip("needs OpenCV or Pillow")
     image, why = decode_image({"format": "jpeg", "data": b"\xff\xd8\xff\xe0 not really a jpeg"}, True)
     assert image is None and "could not decode" in why
 
