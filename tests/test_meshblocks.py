@@ -159,3 +159,80 @@ def test_map_data_never_waits_on_a_stopped_worker():
     threading.Timer(0.3, stop_worker_soon).start()
     with pytest.raises(RuntimeError):
         sender.send_mesh_blocks(200, [mb.MeshBlock.removal((1, 2, 3))], 0.4)
+
+
+def test_split_mesh_splits_triangles_too_big_for_a_block():
+    # Its centroid is in block (1, 1, 0), whose range reaches only half a block past it: packed as is,
+    # the corners at 0 and 2 m would be clipped. Split, every corner fits and the surface is the same.
+    p = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], np.float32)
+    blocks = mb.split_mesh(p, np.array([[0, 1, 2]]), BLOCK)
+    area = 0.0
+    for b in blocks:
+        corner = np.array(b.index) * BLOCK
+        assert (b.positions >= corner - BLOCK / 2 - 1e-6).all() and (b.positions <= corner + 1.5 * BLOCK + 1e-6).all()
+        back = mb.unpack_blocks(mb.pack_blocks([b], BLOCK), BLOCK, 1)[0]
+        np.testing.assert_allclose(back.positions, b.positions, atol=1e-4)
+        t = b.positions[b.triangles.astype(np.int64)]
+        area += 0.5 * np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1).sum()
+    assert area == pytest.approx(2.0, rel=1e-4)
+
+
+def test_a_droppable_message_never_evicts_map_data():
+    import queue
+
+    sender = StreamSender(queue_size=2)
+    sender._sock = object()  # "connected"
+    sender._send_queue = queue.Queue(maxsize=2)
+    sender.send_mesh_blocks(200, [mb.MeshBlock.removal((1, 2, 3))], BLOCK)
+    sender.send_pose(200, (0.0, 0.0, 0.0), mb.yaw_quaternion(0.0))
+    sender.send_pose(200, (1.0, 0.0, 0.0), mb.yaw_quaternion(0.0))  # full: the first pose makes way
+    sender.send_pose(200, (2.0, 0.0, 0.0), mb.yaw_quaternion(0.0))
+    items = list(sender._send_queue.queue)
+    assert items[0].msg.header.message_type == MessageType.MESH_BLOCKS
+    assert json.loads(items[1].get_metadata_string())["position"][0] == 2.0
+    assert sender.dropped_frames == 2
+    # With only map data queued, a frame is dropped rather than evicting it.
+    sender._send_queue = queue.Queue(maxsize=1)
+    sender.send_mesh_blocks(200, [mb.MeshBlock.removal((1, 2, 3))], BLOCK)
+    sender.send_pose(200, (3.0, 0.0, 0.0), mb.yaw_quaternion(0.0))
+    assert [type(i).__name__ for i in sender._send_queue.queue] == ["_Kept"] and sender.dropped_frames == 3
+
+
+def test_ascii_ply_reads_float_lists(tmp_path):
+    from ramms_tools.scripts import map_cli
+
+    path = tmp_path / "tri.ply"
+    path.write_text("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+                    "element face 1\nproperty list uchar int vertex_indices\nproperty list uchar float texcoord\n"
+                    "end_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2 6 0 0 1 0 0.5 0.5\n")
+    positions, tris, colors, normals = map_cli.read_ply(str(path))
+    assert positions.shape == (3, 3) and tris.tolist() == [[0, 1, 2]]
+
+
+@pytest.mark.parametrize("speed", ["0", "-1", "nan", "inf"])
+def test_map_cli_refuses_a_speed_that_is_not_above_zero(speed):
+    import argparse
+
+    from ramms_tools.scripts import map_cli
+
+    with pytest.raises(argparse.ArgumentTypeError):
+        map_cli._positive(speed)
+
+
+def test_a_send_timeout_stops_a_send_to_a_stalled_receiver():
+    import socket
+    import time
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    sender = StreamSender("127.0.0.1", server.getsockname()[1], queue_size=0)
+    sender.connect(send_timeout=0.5)
+    peer, _ = server.accept()  # never reads: the buffers fill and the send stalls
+    t0 = time.monotonic()
+    with pytest.raises(OSError):
+        for _ in range(10000):
+            sender.send_mesh_blocks(200, [mb.MeshBlock.removal((i, 0, 0)) for i in range(20000)], BLOCK)
+    assert time.monotonic() - t0 < 30
+    peer.close()
+    server.close()

@@ -230,15 +230,62 @@ def yaw_quaternion(yaw: float) -> tuple[float, float, float, float]:
 # ── Cutting a whole mesh into blocks, and parts ───────────────────────
 
 
+def subdivide_long_edges(positions: np.ndarray, triangles: np.ndarray, colors: np.ndarray, normals: np.ndarray,
+                         max_edge: float, max_rounds: int = 24):
+    """Split every triangle with an edge longer than ``max_edge`` into four at its edges' midpoints, until
+    none is left (colours and normals are interpolated). Returns (positions, triangles, colors, normals).
+
+    A block can only hold vertices within half a block of itself: a triangle whose edges are all at
+    most half a block long has every corner within that of its centroid, so it fits the block its
+    centroid is in. The midpoints are not shared with a neighbour that was not split, which leaves a
+    T-junction on the shared edge but no gap: the midpoint lies on it.
+    """
+    p = np.asarray(positions, np.float64)
+    c = np.asarray(colors, np.float64)
+    n = np.asarray(normals, np.float64)
+    tri = np.asarray(triangles, np.int64).reshape(-1, 3)
+    for _ in range(max_rounds):
+        if not len(tri):
+            break
+        corners = p[tri]
+        edges = np.linalg.norm(corners - np.roll(corners, -1, axis=1), axis=2)
+        long = edges.max(axis=1) > max_edge
+        if not long.any():
+            break
+        keep, split = tri[~long], tri[long]
+        a, b, cc = split[:, 0], split[:, 1], split[:, 2]
+        base = len(p)
+        k = len(split)
+        mids = [(a, b), (b, cc), (cc, a)]
+        p = np.concatenate([p] + [(p[i] + p[j]) / 2 for i, j in mids])
+        c = np.concatenate([c] + [(c[i] + c[j]) / 2 for i, j in mids])
+        nn = [(n[i] + n[j]) for i, j in mids]
+        nn = [v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12) for v in nn]
+        n = np.concatenate([n] + nn)
+        ab = base + np.arange(k)
+        bc = base + k + np.arange(k)
+        ca = base + 2 * k + np.arange(k)
+        tri = np.concatenate([keep, np.stack([a, ab, ca], 1), np.stack([ab, b, bc], 1),
+                              np.stack([ca, bc, cc], 1), np.stack([ab, bc, ca], 1)])
+    else:
+        raise ValueError(f"a triangle still has an edge over {max_edge} m after {max_rounds} rounds of splitting")
+    return p.astype(np.float32), tri, np.clip(np.rint(c), 0, 255).astype(np.uint8), n.astype(np.float32)
+
+
 def split_mesh(positions: np.ndarray, triangles: np.ndarray, block_size: float,
                colors: Optional[np.ndarray] = None, normals: Optional[np.ndarray] = None) -> list[MeshBlock]:
-    """Cut a mesh into blocks by triangle centroid. A vertex shared by blocks is copied into each."""
+    """Cut a mesh into blocks by triangle centroid. A vertex shared by blocks is copied into each.
+
+    Triangles too big for a block's range (an edge over half a block) are split first
+    (:func:`subdivide_long_edges`), so packing never clips a vertex.
+    """
     p = np.asarray(positions, np.float32)
-    tri = np.asarray(triangles, np.int64)
+    tri = np.asarray(triangles, np.int64).reshape(-1, 3)
     if normals is None:
         normals = normals_from_triangles(p, tri)
     if colors is None:
         colors = np.full((len(p), 3), 200, np.uint8)
+    p, tri, colors, normals = subdivide_long_edges(p, tri, colors, normals, block_size / 2)
     keys = np.floor(p[tri].mean(axis=1) / block_size).astype(np.int64)
     order = np.lexsort((keys[:, 2], keys[:, 1], keys[:, 0]))
     keys, tri = keys[order], tri[order]

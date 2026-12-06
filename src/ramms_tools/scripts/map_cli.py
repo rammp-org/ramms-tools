@@ -78,7 +78,8 @@ def read_ply(path: str):
                     for name, kind, ctype, itype in el["props"]:
                         if kind == "list":
                             c = int(tokens[pos]); pos += 1
-                            row.append([int(t) for t in tokens[pos:pos + c]]); pos += c
+                            conv = int if np.dtype(itype).kind in "iu" else float
+                            row.append([conv(t) for t in tokens[pos:pos + c]]); pos += c
                         else:
                             pos += 1
                     if el["name"] == "face":
@@ -112,6 +113,14 @@ def read_ply(path: str):
     colors = np.stack([col("red"), col("green"), col("blue")], axis=1).astype(np.uint8) if "red" in names else None
     tris = [(f[0], f[i], f[i + 1]) for f in faces for i in range(1, len(f) - 1)]
     return positions, np.array(tris, dtype=np.int64).reshape(-1, 3), colors, normals
+
+
+def _positive(text: str) -> float:
+    """An argparse type: a finite number above 0."""
+    value = float(text)
+    if not np.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a number above 0, not {text}")
+    return value
 
 
 def read_path(path: str) -> list[tuple[float, tuple, tuple]]:
@@ -228,7 +237,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--voxel-size", type=float, default=None)
     p.add_argument("--pose", type=float, nargs=3, metavar=("X", "Y", "YAW"), help="one pose to send after the mesh")
     p.add_argument("--path", help="CSV of poses to replay after the mesh")
-    p.add_argument("--speed", type=float, default=1.0)
+    p.add_argument("--speed", type=_positive, default=1.0)
     p.add_argument("--loop", action="store_true", help="replay the path until Ctrl-C")
     p.set_defaults(func=cmd_send)
 
